@@ -1,7 +1,7 @@
 [project]
-name = "dl-framework-template"
+name = "gat-transformer"
 version = "0.1.0"
-description = "A reusable deep learning training framework template with registry-based architecture."
+description = "GAT-Transformer: Dual-granularity Cross-Modal Fusion Network for Brain Tumor Segmentation"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
