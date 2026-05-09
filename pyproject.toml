@@ -1,7 +1,7 @@
 [project]
-name = "gat-transformer"
+name = "dg-cmfnet"
 version = "0.1.0"
-description = "GAT-Transformer: Dual-granularity Cross-Modal Fusion Network for Brain Tumor Segmentation"
+description = "DG-CMFNet: Dual-granularity Cross-Modal Fusion Network for Brain Tumor Segmentation"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
