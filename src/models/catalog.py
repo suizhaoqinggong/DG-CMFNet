@@ -1,0 +1,22 @@
+"""Model registry catalog."""
+
+from typing import cast
+
+from framework.contracts.model import ModelAdapter
+from framework.registry.registry import Registry
+
+from .dgcmfnet import DGCMFNet
+from .simple_net import SimpleNet
+
+ModelFactory = type[ModelAdapter]
+
+MODEL_REGISTRY_TABLE: dict[str, ModelFactory] = {
+    "simple_net": cast(ModelFactory, SimpleNet),
+    "dgcmfnet": cast(ModelFactory, DGCMFNet),
+}
+
+
+def register_models(registry: Registry[ModelAdapter]) -> None:
+    """Register all models into the given registry."""
+    for name, factory in MODEL_REGISTRY_TABLE.items():
+        registry.register(name, factory)

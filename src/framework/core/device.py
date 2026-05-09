@@ -1,0 +1,33 @@
+"""Device resolution, AMP, and batch movement utilities."""
+
+import torch
+from torch.amp import autocast, GradScaler
+
+from framework.contracts.types import Batch
+
+
+def resolve_device(device_spec: str | None) -> torch.device:
+    """Resolve device string to torch.device."""
+    if device_spec is None or device_spec == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            return torch.device("mps")
+        else:
+            return torch.device("cpu")
+    return torch.device(device_spec)
+
+
+def build_grad_scaler(enabled: bool) -> GradScaler | None:
+    """Build a GradScaler if AMP is enabled."""
+    if enabled:
+        return GradScaler()
+    return None
+
+
+def move_batch_to_device(batch: Batch, device: torch.device) -> Batch:
+    """Move all tensors in a batch to the given device."""
+    return {
+        k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
+        for k, v in batch.items()
+    }

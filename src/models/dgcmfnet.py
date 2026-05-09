@@ -1,0 +1,605 @@
+"""DG-CMFNet: Dual-granularity cross-modal fusion network for brain tumor segmentation."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from framework.contracts.types import Batch, ModelOutput
+
+
+# ---------------------------------------------------------------------------
+# Utility blocks
+# ---------------------------------------------------------------------------
+
+class DoubleConv3d(nn.Module):
+    """(Conv3d -> BN -> ReLU) x2"""
+
+    def __init__(self, in_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm3d(out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm3d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class Down3d(nn.Module):
+    """DoubleConv3d followed by max-pool."""
+
+    def __init__(self, in_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.conv = DoubleConv3d(in_ch, out_ch)
+        self.pool = nn.MaxPool3d(2)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.conv(x)
+        return x, self.pool(x)
+
+
+class Up3d(nn.Module):
+    """Upsample -> concat skip -> DoubleConv3d."""
+
+    def __init__(self, in_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.up = nn.ConvTranspose3d(in_ch, in_ch // 2, kernel_size=2, stride=2)
+        self.conv = DoubleConv3d(in_ch, out_ch)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = self.up(x)
+        # Handle spatial size mismatch
+        if x.shape[2:] != skip.shape[2:]:
+            x = F.interpolate(
+                x, size=skip.shape[2:], mode="trilinear", align_corners=False
+            )
+        x = torch.cat([skip, x], dim=1)
+        return self.conv(x)
+
+
+# ---------------------------------------------------------------------------
+# FG-GIM: Fine-grained Graph Interaction Module
+# ---------------------------------------------------------------------------
+
+
+class FineGrainedGraphInteractionModule(nn.Module):
+    """Voxel-level cross-modal graph attention (GAT-style) with sparse spatial
+    neighbourhoods, as described in DG-CMFNet Section 3.2 (Eqs 1–8).
+
+    Key properties mandated by the paper:
+    - Additive (concat) attention with LeakyReLU  (Eq 4), NOT scaled dot-product.
+    - Sparse spatial neighbourhood  N(i)  to reduce computation and preserve
+      anatomically meaningful interactions.
+    - Multi-head: each head has its own attention vector  a_h ∈ R^{2d}.
+    - Residual reconstruction via  1×1×1 conv after upsampling (Eq 8).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        embed_dim: int = 64,
+        num_heads: int = 4,
+        pool_size: tuple[int, int, int] = (4, 4, 4),
+        window_size: tuple[int, int, int] | None = None,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if embed_dim % num_heads != 0:
+            raise ValueError(f"embed_dim ({embed_dim}) must be divisible by num_heads ({num_heads})")
+        self.in_channels = in_channels
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.pool_size = pool_size
+        self.num_nodes = pool_size[0] * pool_size[1] * pool_size[2]
+
+        # Default window: if not given, use pool_size (i.e. dense spatial graph).
+        # The paper calls for a *sparse* neighbourhood, so providing a value
+        # smaller than pool_size is the intended usage.
+        self.window_size = window_size or pool_size
+
+        # ---- Shared projection  W : C → E  (Eq 3) ----
+        self.W = nn.Linear(in_channels, embed_dim, bias=False)
+
+        head_dim = embed_dim // num_heads
+
+        # ---- Per-head additive attention vectors  a_h = [a_h_left ∥ a_h_right] ----
+        # Decomposition:  a^⊤ [h_i ∥ h_j]  =  a_left^⊤ h_i  +  a_right^⊤ h_j
+        self.a_left = nn.Parameter(torch.empty(num_heads, head_dim))
+        self.a_right = nn.Parameter(torch.empty(num_heads, head_dim))
+        self._reset_attention_parameters()
+
+        self.leaky_relu = nn.LeakyReLU(0.2)
+
+        # ---- Output  C' → C  (part of ψ in Eq 7–8) ----
+        self.out_proj = nn.Linear(embed_dim, in_channels)
+
+        # ---- Reconstruction:  1×1×1 conv after upsampling (Eq 8) ----
+        self.reconstruct = nn.Sequential(
+            nn.Conv3d(in_channels, in_channels, kernel_size=1, bias=False),
+            nn.BatchNorm3d(in_channels),
+        )
+
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+
+        # Lazy cache for the [M·N, M·N] boolean adjacency mask.
+        self._graph_mask: torch.Tensor | None = None
+        self._graph_mask_shape: tuple[int, int] | None = None
+
+    # ------------------------------------------------------------------
+    # Helper: sparse spatial mask
+    # ------------------------------------------------------------------
+
+    def _build_graph_mask(
+        self,
+        M: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a [M·N, M·N] bool mask where entry (s, t) is True iff
+        the spatial positions of the two nodes fall within `window_size`.
+
+        The mask is independent of the modality index — every cross-modal
+        pair shares the same spatial adjacency pattern.
+        """
+        pd, ph, pw = self.pool_size
+        N = self.num_nodes
+        wd, wh, ww = self.window_size
+        rd, rh, rw = wd // 2, wh // 2, ww // 2
+
+        # Spatial positions on the pooled grid
+        pos = torch.stack(
+            torch.meshgrid(
+                torch.arange(pd, device=device),
+                torch.arange(ph, device=device),
+                torch.arange(pw, device=device),
+                indexing="ij",
+            ),
+            dim=-1,
+        ).float()  # [pd, ph, pw, 3]
+        pos_flat = pos.view(N, 3)  # [N, 3]
+
+        # Chebyshev (L∞) distance within radius → sparse neighbourhood
+        dist = (pos_flat.unsqueeze(0) - pos_flat.unsqueeze(1)).abs()  # [N, N, 3]
+        spatial_mask = (
+            (dist[..., 0] <= rd) & (dist[..., 1] <= rh) & (dist[..., 2] <= rw)
+        )  # [N, N]
+
+        # Expand to the full graph (cross-modal): repeat M times along both axes
+        return spatial_mask.repeat(M, M)  # [M·N, M·N]
+
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
+
+    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+        """
+        Args:
+            features: list of M tensors, each  [B, C, D, H, W]
+
+        Returns:
+            list of M refined tensors, each  [B, C, D, H, W]
+        """
+        M = len(features)
+        B, C, D, H, W = features[0].shape
+        device = features[0].device
+        pd, ph, pw = self.pool_size
+        N = self.num_nodes
+        total = M * N
+        n_heads = self.num_heads
+        head_dim = self.embed_dim // n_heads
+
+        # ----------------------------------------------------------------
+        # 1. Adaptive pool → compact node representations (Eq 1)
+        # ----------------------------------------------------------------
+        z_parts: list[torch.Tensor] = []
+        for feat in features:
+            p = F.adaptive_avg_pool3d(feat, self.pool_size)       # [B, C, pd, ph, pw]
+            p = p.view(B, C, -1).permute(0, 2, 1).contiguous()    # [B, N, C]
+            z_parts.append(p)
+
+        # Concatenate all modality nodes → graph node set  V (Eq 2)
+        z = torch.cat(z_parts, dim=1)  # [B, M·N, C]
+
+        # ----------------------------------------------------------------
+        # 2. Build / cache sparse spatial adjacency mask
+        # ----------------------------------------------------------------
+        mask_key = (total, total)
+        if self._graph_mask is None or self._graph_mask_shape != mask_key:
+            self._graph_mask = self._build_graph_mask(M, device)
+            self._graph_mask_shape = mask_key
+
+        graph_mask = self._graph_mask.to(device=device)  # [total, total]
+
+        # ----------------------------------------------------------------
+        # 3. Project to shared embedding (Eq 3):  h = W z
+        # ----------------------------------------------------------------
+        h = self.W(z)  # [B, total, E]
+        h = h.view(B, total, n_heads, head_dim)  # [B, total, H, d]
+
+        # ----------------------------------------------------------------
+        # 4. GAT additive attention (Eq 4)
+        #    e_{ij}^h = LeakyReLU( a_h^⊤ [h_i^h ∥ h_j^h] )
+        #             = LeakyReLU( a_left_h^⊤ h_i^h  +  a_right_h^⊤ h_j^h )
+        # ----------------------------------------------------------------
+        score_src = (h * self.a_left.view(1, 1, n_heads, head_dim)).sum(dim=-1)   # [B, total, H]
+        score_dst = (h * self.a_right.view(1, 1, n_heads, head_dim)).sum(dim=-1)  # [B, total, H]
+
+        # Pairwise scores (dense, decomposed):  [B, total, total, H]
+        e = score_src.unsqueeze(2) + score_dst.unsqueeze(1)
+        e = self.leaky_relu(e)
+
+        # ----------------------------------------------------------------
+        # 5. Softmax normalisation over neighbourhood (Eq 5)
+        # ----------------------------------------------------------------
+        e = e.masked_fill(~graph_mask.unsqueeze(0).unsqueeze(-1), float("-inf"))
+        alpha = F.softmax(e, dim=2)  # [B, total, total, H] — dim 2 = dst
+        alpha = torch.nan_to_num(alpha, nan=0.0)  # safeguard isolated nodes
+        alpha = self.dropout(alpha)
+
+        # ----------------------------------------------------------------
+        # 6. Weighted aggregation (Eq 6):  ẑ_i = Σ_j α_{ij} h_j
+        # ----------------------------------------------------------------
+        out = torch.einsum("bijh,bjhd->bihd", alpha, h)  # [B, total, H, d]
+        out = out.reshape(B, total, self.embed_dim)      # [B, total, E]
+
+        # ----------------------------------------------------------------
+        # 7. Project  C' → C  (part of ψ in Eqs 7–8)
+        # ----------------------------------------------------------------
+        out = self.out_proj(out)  # [B, total, C]
+
+        # ----------------------------------------------------------------
+        # 8. Reconstruction (Eq 8):  X̃ = X + ψ(Ẑ)
+        #    ψ:  reshape → upsample → 1×1×1 conv
+        # ----------------------------------------------------------------
+        refined: list[torch.Tensor] = []
+        for m in range(M):
+            m_start = m * N
+            m_end = (m + 1) * N
+            node_feat = out[:, m_start:m_end, :]  # [B, N, C]
+
+            # Reshape to spatial volume
+            node_feat = node_feat.permute(0, 2, 1).contiguous().view(B, C, pd, ph, pw)
+
+            # Upsample to original resolution
+            node_feat = F.interpolate(
+                node_feat, size=(D, H, W), mode="trilinear", align_corners=False
+            )
+
+            # 1×1×1 conv refinement + residual
+            node_feat = self.reconstruct(node_feat)
+            refined.append(features[m] + node_feat)
+
+        return refined
+
+    def _reset_attention_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.a_left)
+        nn.init.xavier_uniform_(self.a_right)
+
+
+# ---------------------------------------------------------------------------
+# CG-GFM: Coarse-grained Global Fusion Module
+# ---------------------------------------------------------------------------
+
+class PatchEmbed3d(nn.Module):
+    """3D patch embedding."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        embed_dim: int,
+        patch_size: tuple[int, int, int] = (4, 4, 4),
+    ) -> None:
+        super().__init__()
+        self.patch_size = patch_size
+        self.proj = nn.Conv3d(
+            in_channels, embed_dim, kernel_size=patch_size, stride=patch_size
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, D, H, W]
+        x = self.proj(x)  # [B, E, D//p, H//p, W//p]
+        B, E, Dp, Hp, Wp = x.shape
+        x = x.flatten(2).transpose(1, 2).contiguous()  # [B, N, E]
+        return x
+
+
+class TransformerEncoderBlock(nn.Module):
+    """Standard Transformer encoder block with pre-norm."""
+
+    def __init__(self, embed_dim: int, num_heads: int, mlp_ratio: float = 4.0, dropout: float = 0.0) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=dropout, batch_first=True
+        )
+        self.norm2 = nn.LayerNorm(embed_dim)
+        mlp_hidden = int(embed_dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(embed_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden, embed_dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Pre-norm MHSA
+        x = x + self.attn(self.norm1(x), self.norm1(x), self.norm1(x))[0]
+        # Pre-norm MLP
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class CoarseGrainedGlobalFusionModule(nn.Module):
+    """Patch-level Transformer-based global fusion at bottleneck."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        embed_dim: int = 256,
+        patch_size: tuple[int, int, int] = (4, 4, 4),
+        num_heads: int = 8,
+        num_layers: int = 2,
+        num_modalities: int = 4,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.embed_dim = embed_dim
+        self.patch_size = patch_size
+        self.num_modalities = num_modalities
+
+        self.patch_embed = nn.ModuleList(
+            [PatchEmbed3d(in_channels, embed_dim, patch_size) for _ in range(num_modalities)]
+        )
+
+        # Learnable positional encoding (shared across modalities)
+        # We'll initialize it lazily based on sequence length
+        self.pos_embed: nn.Parameter | None = None
+
+        self.transformer_blocks = nn.ModuleList(
+            [TransformerEncoderBlock(embed_dim, num_heads) for _ in range(num_layers)]
+        )
+
+        # Project back to spatial feature maps
+        self.unpatch_proj = nn.Sequential(
+            nn.Linear(embed_dim, in_channels * math.prod(patch_size)),
+        )
+
+    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+        """
+        Args:
+            features: list of M tensors, each [B, C, D, H, W]
+        Returns:
+            list of M tensors, each [B, C, D, H, W]
+        """
+        M = len(features)
+        B, C, D, H, W = features[0].shape
+        device = features[0].device
+        p_d, p_h, p_w = self.patch_size
+
+        # Pad to multiples of patch size
+        pad_d = (p_d - D % p_d) % p_d
+        pad_h = (p_h - H % p_h) % p_h
+        pad_w = (p_w - W % p_w) % p_w
+        padded_features = []
+        for feat in features:
+            if pad_d > 0 or pad_h > 0 or pad_w > 0:
+                feat = F.pad(feat, (0, pad_w, 0, pad_h, 0, pad_d))
+            padded_features.append(feat)
+
+        Dp, Hp, Wp = D + pad_d, H + pad_h, W + pad_w
+
+        # Patch embed each modality
+        tokens_list = []
+        for m in range(M):
+            tok = self.patch_embed[m](padded_features[m])  # [B, N_m, E]
+            tokens_list.append(tok)
+
+        # Concatenate across modalities: [B, sum(N_m), E]
+        tokens = torch.cat(tokens_list, dim=1)  # [B, M*N, E]
+
+        # Lazy init positional encoding
+        if self.pos_embed is None or self.pos_embed.shape[1] != tokens.shape[1]:
+            seq_len = tokens.shape[1]
+            self.pos_embed = nn.Parameter(torch.zeros(1, seq_len, self.embed_dim, device=device))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        tokens = tokens + self.pos_embed
+
+        # Transformer blocks
+        for block in self.transformer_blocks:
+            tokens = block(tokens)
+
+        # Split back to modalities
+        N_per_mod = tokens_list[0].shape[1]
+        out_features = []
+        for m in range(M):
+            tok = tokens[:, m * N_per_mod : (m + 1) * N_per_mod, :]  # [B, N, E]
+            tok = self.unpatch_proj(tok)  # [B, N, C * p_d * p_h * p_w]
+
+            # Reshape to patches
+            tok = tok.view(B, N_per_mod, C, p_d, p_h, p_w)
+
+            # Fold patches back to volume
+            n_d, n_h, n_w = Dp // p_d, Hp // p_h, Wp // p_w
+            tok = tok.view(B, n_d, n_h, n_w, C, p_d, p_h, p_w)
+            tok = tok.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
+            tok = tok.view(B, C, Dp, Hp, Wp)
+
+            # Crop back to original size and residual
+            if pad_d > 0 or pad_h > 0 or pad_w > 0:
+                tok = tok[:, :, :D, :H, :W]
+            out_features.append(features[m] + tok)
+
+        return out_features
+
+
+# ---------------------------------------------------------------------------
+# Modality-specific Encoder
+# ---------------------------------------------------------------------------
+
+class ModalityEncoder(nn.Module):
+    """U-Net style encoder for a single modality."""
+
+    def __init__(self, in_ch: int = 1, base_ch: int = 32) -> None:
+        super().__init__()
+        self.enc0 = Down3d(in_ch, base_ch)       # -> base_ch
+        self.enc1 = Down3d(base_ch, base_ch * 2)  # -> base_ch*2
+        self.enc2 = Down3d(base_ch * 2, base_ch * 4)  # -> base_ch*4
+        self.bottleneck = DoubleConv3d(base_ch * 4, base_ch * 8)  # -> base_ch*8
+
+    def forward(self, x: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor]:
+        skips: list[torch.Tensor] = []
+        s0, x = self.enc0(x)
+        skips.append(s0)
+        s1, x = self.enc1(x)
+        skips.append(s1)
+        s2, x = self.enc2(x)
+        skips.append(s2)
+        x = self.bottleneck(x)
+        return skips, x
+
+
+# ---------------------------------------------------------------------------
+# Shared Decoder
+# ---------------------------------------------------------------------------
+
+class SharedDecoder(nn.Module):
+    """U-Net style decoder with skip connections."""
+
+    def __init__(self, base_ch: int = 32, out_ch: int = 4) -> None:
+        super().__init__()
+        # Input from bottleneck (after fusion): base_ch*8 * M (concatenated modalities)
+        # Actually after fusion we keep per-modality features, then fuse at decoder input
+        self.up0 = Up3d(base_ch * 8, base_ch * 4)
+        self.up1 = Up3d(base_ch * 4, base_ch * 2)
+        self.up2 = Up3d(base_ch * 2, base_ch)
+        self.out_conv = nn.Conv3d(base_ch, out_ch, kernel_size=1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        skips: list[torch.Tensor],
+    ) -> torch.Tensor:
+        x = self.up0(x, skips[2])
+        x = self.up1(x, skips[1])
+        x = self.up2(x, skips[0])
+        return self.out_conv(x)
+
+
+# ---------------------------------------------------------------------------
+# DG-CMFNet
+# ---------------------------------------------------------------------------
+
+class DGCMFNet(nn.Module):
+    """Dual-granularity Cross-Modal Fusion Network for brain tumor segmentation."""
+
+    def __init__(
+        self,
+        num_classes: int = 4,
+        num_modalities: int = 4,
+        base_ch: int = 32,
+        fg_gim_stages: list[int] | None = None,
+        fg_gim_embed_dim: int = 64,
+        fg_gim_num_heads: int = 4,
+        fg_gim_window_size: tuple[int, int, int] | None = None,
+        cg_gfm_embed_dim: int = 256,
+        cg_gfm_num_heads: int = 8,
+        cg_gfm_num_layers: int = 2,
+        cg_gfm_patch_size: tuple[int, int, int] = (4, 4, 4),
+    ) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.num_modalities = num_modalities
+        self.base_ch = base_ch
+
+        # Modality-independent encoders
+        self.encoders = nn.ModuleList(
+            [ModalityEncoder(in_ch=1, base_ch=base_ch) for _ in range(num_modalities)]
+        )
+
+        # FG-GIM applied at selected encoder stages
+        # We apply it after stages 1 and 2 (indices 1, 2 in skip list)
+        stages = fg_gim_stages or [1, 2]
+        self.fg_gim_stages = stages
+        channels_at_stage = {
+            0: base_ch,
+            1: base_ch * 2,
+            2: base_ch * 4,
+        }
+        self.fg_gims = nn.ModuleDict()
+        for stage in stages:
+            ch = channels_at_stage[stage]
+            self.fg_gims[str(stage)] = FineGrainedGraphInteractionModule(
+                in_channels=ch,
+                embed_dim=fg_gim_embed_dim,
+                num_heads=fg_gim_num_heads,
+                window_size=fg_gim_window_size,
+            )
+
+        # CG-GFM at bottleneck
+        self.cg_gfm = CoarseGrainedGlobalFusionModule(
+            in_channels=base_ch * 8,
+            embed_dim=cg_gfm_embed_dim,
+            patch_size=cg_gfm_patch_size,
+            num_heads=cg_gfm_num_heads,
+            num_layers=cg_gfm_num_layers,
+            num_modalities=num_modalities,
+        )
+
+        # Fusion: combine modality features before decoder
+        self.bottleneck_fusion = nn.Sequential(
+            nn.Conv3d(base_ch * 8 * num_modalities, base_ch * 8, kernel_size=1, bias=False),
+            nn.BatchNorm3d(base_ch * 8),
+            nn.ReLU(inplace=True),
+        )
+
+        # Shared decoder
+        self.decoder = SharedDecoder(base_ch=base_ch, out_ch=num_classes)
+
+    def forward(self, batch: Batch) -> ModelOutput:
+        x = batch["signal"]  # [B, M, D, H, W]
+        B, M, D, H, W = x.shape
+
+        # Split modalities
+        modality_inputs = [x[:, m : m + 1, ...] for m in range(M)]
+
+        # Encode each modality independently
+        all_skips: list[list[torch.Tensor]] = []
+        all_bottlenecks: list[torch.Tensor] = []
+        for m in range(M):
+            skips, bottleneck = self.encoders[m](modality_inputs[m])
+            all_skips.append(skips)
+            all_bottlenecks.append(bottleneck)
+
+        # Apply FG-GIM at selected stages
+        for stage in self.fg_gim_stages:
+            stage_feats = [all_skips[m][stage] for m in range(M)]
+            refined = self.fg_gims[str(stage)](stage_feats)
+            for m in range(M):
+                all_skips[m][stage] = refined[m]
+
+        # Apply CG-GFM at bottleneck
+        refined_bottlenecks = self.cg_gfm(all_bottlenecks)
+
+        # Fuse modality bottleneck features
+        fused_bottleneck = torch.cat(refined_bottlenecks, dim=1)  # [B, M*C, D', H', W']
+        fused_bottleneck = self.bottleneck_fusion(fused_bottleneck)
+
+        # Aggregate skip connections (mean across modalities)
+        fused_skips: list[torch.Tensor] = []
+        for stage in range(len(all_skips[0])):
+            stage_feats = torch.stack([all_skips[m][stage] for m in range(M)], dim=0)
+            fused_skips.append(stage_feats.mean(dim=0))
+
+        # Decode
+        logits = self.decoder(fused_bottleneck, fused_skips)
+        return logits

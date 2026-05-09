@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+runs/
+*.egg-info/
+dist/
+build/
+.DS_Store
+*.pt
+*.pth
+metrics.jsonl
+.idea/
+.vscode/
+*.swp
+*.swo
