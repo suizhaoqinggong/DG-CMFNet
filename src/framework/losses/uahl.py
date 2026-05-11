@@ -49,13 +49,14 @@ class UncertaintyAwareHybridLoss(nn.Module):
         probs: torch.Tensor,
         targets_onehot: torch.Tensor,
     ) -> torch.Tensor:
-        """Focal loss term per voxel-class."""
-        # Avoid log(0)
+        """Focal term F_{nc} = -(1 - p_{nc})^gamma * log(p_{nc}).
+
+        Computed over all voxel-class pairs as per Eq. 16.
+        """
         probs_clamped = torch.clamp(probs, min=self.epsilon, max=1.0 - self.epsilon)
-        # Only apply to positive classes (where target == 1)
         focal = -(1 - probs_clamped) ** self.gamma * torch.log(probs_clamped)
-        focal = focal * targets_onehot
-        return focal.mean()
+        dims = list(range(2, focal.ndim))
+        return focal.sum(dim=dims).mean()
 
     def _entropy_term(self, probs: torch.Tensor) -> torch.Tensor:
         """Predictive uncertainty via entropy."""
