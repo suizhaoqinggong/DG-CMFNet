@@ -43,7 +43,7 @@ def register_builtin_metrics(registry: Registry[Metric]) -> None:
     registry.register("iou", IoUMetric)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RegistryBundle:
     """Holds all component registries."""
 

@@ -10,7 +10,7 @@ from typing import Any
 import tomli_w
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RunLayout:
     """Paths for a single experiment run."""
 

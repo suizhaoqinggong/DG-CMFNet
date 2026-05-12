@@ -1,6 +1,6 @@
 """Structured experiment logging protocol."""
 
-from typing import Any, Protocol
+from typing import Any, Dict, Optional, Protocol, Union
 
 
 class ExperimentLogger(Protocol):
@@ -12,13 +12,13 @@ class ExperimentLogger(Protocol):
     def log_params(self, params: dict[str, Any]) -> None:
         ...
 
-    def log_metrics(self, metrics: dict[str, float | int], step: int | None = None) -> None:
+    def log_metrics(self, metrics: Dict[str, Union[float, int]], step: Optional[int] = None) -> None:
         ...
 
-    def log_histogram(self, name: str, values: Any, step: int | None = None) -> None:
+    def log_histogram(self, name: str, values: Any, step: Optional[int] = None) -> None:
         ...
 
-    def log_figure(self, name: str, figure: Any, step: int | None = None) -> None:
+    def log_figure(self, name: str, figure: Any, step: Optional[int] = None) -> None:
         ...
 
     def end_run(self) -> None:
@@ -34,13 +34,13 @@ class NullExperimentLogger:
     def log_params(self, params: dict[str, Any]) -> None:
         pass
 
-    def log_metrics(self, metrics: dict[str, float | int], step: int | None = None) -> None:
+    def log_metrics(self, metrics: Dict[str, Union[float, int]], step: Optional[int] = None) -> None:
         pass
 
-    def log_histogram(self, name: str, values: Any, step: int | None = None) -> None:
+    def log_histogram(self, name: str, values: Any, step: Optional[int] = None) -> None:
         pass
 
-    def log_figure(self, name: str, figure: Any, step: int | None = None) -> None:
+    def log_figure(self, name: str, figure: Any, step: Optional[int] = None) -> None:
         pass
 
     def end_run(self) -> None:

@@ -21,7 +21,7 @@ from framework.logging.structured_logger import ExperimentLogger, NullExperiment
 from framework.metrics.collection import MetricCollection
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class TrainerSettings:
     """Training hyperparameters."""
 
@@ -82,7 +82,6 @@ class Trainer:
                 mode=mode,
                 factor=settings.lr_scheduler_factor,
                 patience=settings.lr_scheduler_patience,
-                verbose=True,
             )
 
         self._best_val_metrics: MetricResults = {}

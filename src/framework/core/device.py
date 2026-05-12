@@ -1,12 +1,13 @@
 """Device resolution, AMP, and batch movement utilities."""
 
 import torch
-from torch.amp import autocast, GradScaler
+from torch.amp import GradScaler, autocast
+from typing import Optional, Union
 
 from framework.contracts.types import Batch
 
 
-def resolve_device(device_spec: str | None) -> torch.device:
+def resolve_device(device_spec: Optional[str]) -> torch.device:
     """Resolve device string to torch.device."""
     if device_spec is None or device_spec == "auto":
         if torch.cuda.is_available():
@@ -18,7 +19,7 @@ def resolve_device(device_spec: str | None) -> torch.device:
     return torch.device(device_spec)
 
 
-def build_grad_scaler(enabled: bool) -> GradScaler | None:
+def build_grad_scaler(enabled: bool) -> Optional[GradScaler]:
     """Build a GradScaler if AMP is enabled."""
     if enabled:
         return GradScaler()

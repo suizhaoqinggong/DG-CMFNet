@@ -1,6 +1,6 @@
 """TensorBoard experiment logger."""
 
-from typing import Any
+from typing import Any, Dict, Optional, Union
 
 from torch.utils.tensorboard import SummaryWriter
 
@@ -22,14 +22,14 @@ class TensorBoardLogger:
         for key, value in params.items():
             self.writer.add_text(f"param/{key}", str(value))
 
-    def log_metrics(self, metrics: dict[str, float | int], step: int | None = None) -> None:
+    def log_metrics(self, metrics: Dict[str, Union[float, int]], step: Optional[int] = None) -> None:
         for key, value in metrics.items():
             self.writer.add_scalar(key, value, step or 0)
 
-    def log_histogram(self, name: str, values: Any, step: int | None = None) -> None:
+    def log_histogram(self, name: str, values: Any, step: Optional[int] = None) -> None:
         self.writer.add_histogram(name, values, step or 0)
 
-    def log_figure(self, name: str, figure: Any, step: int | None = None) -> None:
+    def log_figure(self, name: str, figure: Any, step: Optional[int] = None) -> None:
         self.writer.add_figure(name, figure, step or 0)
 
     def end_run(self) -> None:

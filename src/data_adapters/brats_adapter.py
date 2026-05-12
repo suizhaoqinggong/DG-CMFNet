@@ -131,8 +131,8 @@ class BraTSDatasetRaw(Dataset):
         volume, seg = self._load_case(case_id)
         volume, seg = self._preprocess(volume, seg)
 
-        volume_tensor = torch.from_numpy(volume).permute(0, 3, 1, 2).contiguous()
-        seg_tensor = torch.from_numpy(seg).permute(2, 0, 1).contiguous().long()
+        volume_tensor = torch.from_numpy(volume.copy()).permute(0, 3, 1, 2).contiguous()
+        seg_tensor = torch.from_numpy(seg.copy()).permute(2, 0, 1).contiguous().long()
 
         return Sample(
             signal=volume_tensor,
@@ -166,15 +166,15 @@ class BraTSDatasetPreprocessed(Dataset):
         data = np.load(path)
 
         volume = np.stack(
-            [data["t1n"], data["t1c"], data["t2w"], data["t2f"]], axis=0
+            [data["t1"], data["t1ce"], data["t2"], data["flair"]], axis=0
         ).astype(np.float32)
         seg = data["seg"].astype(np.int64)
 
         if self.augment is not None:
             volume, seg = self.augment(volume, seg)
 
-        volume_tensor = torch.from_numpy(volume).permute(0, 3, 1, 2).contiguous()
-        seg_tensor = torch.from_numpy(seg).permute(2, 0, 1).contiguous().long()
+        volume_tensor = torch.from_numpy(volume.copy()).permute(0, 3, 1, 2).contiguous()
+        seg_tensor = torch.from_numpy(seg.copy()).permute(2, 0, 1).contiguous().long()
 
         return Sample(
             signal=volume_tensor,
@@ -207,7 +207,7 @@ class BraTSDataAdapter(DataAdapter):
 
     def __init__(
         self,
-        root_dir: str = "/Users/azure/BraTS-MEN-Train",
+        root_dir: str = "/home/cjh/data/ASNR-MICCAI-BraTS2023-GLI-Challenge-TrainingData",
         val_ratio: float = 0.15,
         test_ratio: float = 0.15,
         seed: int = 42,

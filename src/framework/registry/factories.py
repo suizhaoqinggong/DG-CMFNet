@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import tomllib
+import tomli as tomllib
 
 from framework.contracts.data import DataAdapter
 from framework.contracts.metric import Metric
@@ -64,7 +64,7 @@ def require_list(config: dict[str, Any], key: str, context: str) -> list[Any]:
     return value
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ComponentBundle:
     """Fully assembled experiment components."""
 

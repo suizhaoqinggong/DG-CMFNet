@@ -1,6 +1,6 @@
 """Core type definitions for the framework."""
 
-from typing import TypedDict, Any
+from typing import Any, Dict, TypedDict, Union
 
 import torch
 
@@ -28,4 +28,4 @@ ModelOutput = torch.Tensor
 Predictions = torch.Tensor
 Targets = torch.Tensor
 LossValue = torch.Tensor
-MetricResults = dict[str, float | int]
+MetricResults = Dict[str, Union[float, int]]

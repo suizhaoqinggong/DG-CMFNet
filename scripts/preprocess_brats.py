@@ -23,13 +23,17 @@ import nibabel as nib
 import numpy as np
 from scipy.ndimage import zoom
 
-MODALITY_FILES = {
-    "t1n": "t1n.nii.gz",
-    "t1c": "t1c.nii.gz",
-    "t2w": "t2w.nii.gz",
-    "t2f": "t2f.nii.gz",
+MODALITY_KEYS = ["t1", "t1ce", "t2", "flair"]
+
+# Possible file suffixes per modality — tried in order (supports BraTS MEN + GLI naming)
+_MODALITY_SUFFIXES: dict[str, list[str]] = {
+    "t1": ["t1.nii.gz", "t1n.nii.gz"],
+    "t1ce": ["t1ce.nii.gz", "t1c.nii.gz"],
+    "t2": ["t2.nii.gz", "t2w.nii.gz"],
+    "flair": ["flair.nii.gz", "t2f.nii.gz"],
 }
-SEG_FILE = "seg.nii.gz"
+
+_SEG_SUFFIXES = ["truth.nii.gz", "seg.nii.gz"]
 LABEL_REMAP = {0: 0, 1: 1, 2: 2, 4: 3}
 
 
@@ -93,13 +97,21 @@ def process_case(
     if out_path.exists() and not overwrite:
         return {"case_id": case_id, "status": "skipped"}
 
+    def _find_any_file(candidates: list[str]) -> Path:
+        for suffix in candidates:
+            exact = case_dir / suffix
+            if exact.exists():
+                return exact
+            matches = list(case_dir.glob(f"*{suffix}"))
+            if matches:
+                return matches[0]
+        raise FileNotFoundError(f"{case_id}: missing any of {candidates}")
+
     mod_arrays: list[np.ndarray] = []
     spacings: list[np.ndarray] = []
 
-    for mod_key, fname in MODALITY_FILES.items():
-        fpath = case_dir / fname
-        if not fpath.exists():
-            raise FileNotFoundError(f"{case_id}: missing {fname}")
+    for mod_key in MODALITY_KEYS:
+        fpath = _find_any_file(_MODALITY_SUFFIXES[mod_key])
         nii = nib.load(str(fpath))
         data = nii.get_fdata().astype(np.float32)
         mod_arrays.append(np.transpose(data, (2, 0, 1)))
@@ -107,9 +119,7 @@ def process_case(
 
     volume = np.stack(mod_arrays, axis=0).astype(np.float32)
 
-    seg_path = case_dir / SEG_FILE
-    if not seg_path.exists():
-        raise FileNotFoundError(f"{case_id}: missing {SEG_FILE}")
+    seg_path = _find_any_file(_SEG_SUFFIXES)
     seg_nii = nib.load(str(seg_path))
     seg = seg_nii.get_fdata().astype(np.int64)
     seg = np.transpose(seg, (2, 0, 1))
@@ -127,7 +137,7 @@ def process_case(
     volume_rs = _zscore_normalize(volume_rs)
 
     save_dict: dict[str, np.ndarray] = {}
-    for i, key in enumerate(MODALITY_FILES):
+    for i, key in enumerate(MODALITY_KEYS):
         save_dict[key] = volume_rs[i].astype(np.float32)
     save_dict["seg"] = seg_rs.astype(np.int8)
     save_dict["orig_spacing"] = orig_spacing.astype(np.float32)
@@ -172,6 +182,8 @@ def main() -> None:
     if not case_dirs:
         print(f"ERROR: no case directories found in {input_dir}")
         sys.exit(1)
+
+    os.makedirs(output_dir, exist_ok=True)
 
     print(f"Found {len(case_dirs)} cases")
     print(f"Target spacing:  {target_spacing.tolist()} mm")

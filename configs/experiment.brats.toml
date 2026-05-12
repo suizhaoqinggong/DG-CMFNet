@@ -6,7 +6,7 @@ class_names = ["background", "NCR_NET", "ED", "ET"]
 
 [data]
 adapter = "brats"
-root_dir = "/Users/azure/BraTS-MEN-Train"
+root_dir = "/home/cjh/data/ASNR-MICCAI-BraTS2023-GLI-Challenge-TrainingData"
 batch_size = 1
 num_workers = 0
 val_ratio = 0.15
@@ -14,7 +14,7 @@ test_ratio = 0.15
 crop_to_brain = false
 normalize = true
 use_preprocessed = true
-preprocessed_dir = "/Users/azure/BraTS-preprocessed"
+preprocessed_dir = "/home/cjh/DG-CMFNet/data/brats2023"
 augment_train = true
 crop_size = [128, 128, 128]
 
@@ -33,7 +33,7 @@ weight_decay = 1e-5
 [trainer]
 epochs = 100
 patience = 50
-device = "auto"
+device = "cuda:0"
 amp = true
 grad_clip_norm = 1.0
 lr_scheduler = true
