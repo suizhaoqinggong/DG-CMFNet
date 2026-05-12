@@ -8,7 +8,7 @@ import torch
 
 from framework.contracts.metric import Metric
 from framework.contracts.types import MetricResults, Predictions, Targets
-from framework.metrics._helpers import prepare_metric_inputs, scalar_metric_value
+from framework.metrics._helpers import scalar_metric_value
 
 
 class DiceMetric:
@@ -31,13 +31,16 @@ class DiceMetric:
         self._union: torch.Tensor | None = None
 
     def update(self, preds: Predictions, targets: Targets) -> None:
-        preds, targets = prepare_metric_inputs(preds, targets)
+        preds = preds.detach()
+        targets = targets.detach()
         # preds: [B, C, ...] softmax probabilities
         # targets: [B, ...] integer labels
 
         if self._intersection is None:
-            self._intersection = torch.zeros(self.num_classes)
-            self._union = torch.zeros(self.num_classes)
+            self._intersection = torch.zeros(self.num_classes, device=preds.device)
+            self._union = torch.zeros(self.num_classes, device=preds.device)
+
+        assert self._union is not None
 
         # Get predicted classes
         pred_labels = torch.argmax(preds, dim=1)  # [B, ...]
@@ -50,8 +53,8 @@ class DiceMetric:
         for c in range(self.num_classes):
             pred_c = (pred_labels == c).float()
             target_c = (targets == c).float()
-            self._intersection[c] += (pred_c * target_c).sum().item()
-            self._union[c] += (pred_c + target_c).sum().item()
+            self._intersection[c] += (pred_c * target_c).sum()
+            self._union[c] += (pred_c + target_c).sum()
 
     def compute(self) -> MetricResults:
         if self._intersection is None:

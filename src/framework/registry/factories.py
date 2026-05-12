@@ -98,7 +98,16 @@ def build_component_bundle(
     data_section = config.get("data", {})
     data_adapter_name = require_string(data_section, "adapter", "[data]")
     # Filter out generic dataloader params; only pass adapter-specific params
-    _dl_keys = {"adapter", "batch_size", "num_workers", "shuffle", "pin_memory", "drop_last"}
+    _dl_keys = {
+        "adapter",
+        "batch_size",
+        "num_workers",
+        "shuffle",
+        "pin_memory",
+        "drop_last",
+        "persistent_workers",
+        "prefetch_factor",
+    }
     data_kwargs = {k: v for k, v in data_section.items() if k not in _dl_keys}
     data_adapter = registries.data_adapters.create(data_adapter_name, **data_kwargs)
     data_adapter.prepare()
@@ -106,27 +115,38 @@ def build_component_bundle(
     train_ds, val_ds, test_ds = data_adapter.get_splits()
     batch_size = int(data_section.get("batch_size", 32))
     num_workers = int(data_section.get("num_workers", 0))
+    pin_memory = bool(data_section.get("pin_memory", False))
+    persistent_workers = bool(data_section.get("persistent_workers", False)) and num_workers > 0
+    prefetch_factor = int(data_section.get("prefetch_factor", 2)) if num_workers > 0 else None
+    drop_last = bool(data_section.get("drop_last", False))
+
+    loader_kwargs = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "persistent_workers": persistent_workers,
+        "collate_fn": data_adapter.collate_fn,
+    }
+    if prefetch_factor is not None:
+        loader_kwargs["prefetch_factor"] = prefetch_factor
 
     train_loader = DataLoader(
         train_ds,
-        batch_size=batch_size,
         shuffle=True,
-        num_workers=num_workers,
-        collate_fn=data_adapter.collate_fn,
+        drop_last=drop_last,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
-        batch_size=batch_size,
         shuffle=False,
-        num_workers=num_workers,
-        collate_fn=data_adapter.collate_fn,
+        drop_last=False,
+        **loader_kwargs,
     )
     test_loader = DataLoader(
         test_ds,
-        batch_size=batch_size,
         shuffle=False,
-        num_workers=num_workers,
-        collate_fn=data_adapter.collate_fn,
+        drop_last=False,
+        **loader_kwargs,
     )
 
     # --- Model ---

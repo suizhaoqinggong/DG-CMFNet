@@ -8,7 +8,7 @@ import torch
 
 from framework.contracts.metric import Metric
 from framework.contracts.types import MetricResults, Predictions, Targets
-from framework.metrics._helpers import prepare_metric_inputs, scalar_metric_value
+from framework.metrics._helpers import scalar_metric_value
 
 
 class IoUMetric:
@@ -31,13 +31,16 @@ class IoUMetric:
         self._total: torch.Tensor | None = None
 
     def update(self, preds: Predictions, targets: Targets) -> None:
-        preds, targets = prepare_metric_inputs(preds, targets)
+        preds = preds.detach()
+        targets = targets.detach()
         # preds: [B, C, ...] softmax probabilities
         # targets: [B, ...] integer labels
 
         if self._intersection is None:
-            self._intersection = torch.zeros(self.num_classes)
-            self._total = torch.zeros(self.num_classes)
+            self._intersection = torch.zeros(self.num_classes, device=preds.device)
+            self._total = torch.zeros(self.num_classes, device=preds.device)
+
+        assert self._total is not None
 
         pred_labels = torch.argmax(preds, dim=1)  # [B, ...]
 
@@ -49,8 +52,8 @@ class IoUMetric:
         for c in range(self.num_classes):
             pred_c = (pred_labels == c).float()
             target_c = (targets == c).float()
-            intersection = (pred_c * target_c).sum().item()
-            union = ((pred_c + target_c) > 0).float().sum().item()
+            intersection = (pred_c * target_c).sum()
+            union = ((pred_c + target_c) > 0).float().sum()
             self._intersection[c] += intersection
             self._total[c] += union
 

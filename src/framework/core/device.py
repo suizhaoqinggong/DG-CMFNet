@@ -1,8 +1,13 @@
 """Device resolution, AMP, and batch movement utilities."""
 
+from typing import Optional
+
 import torch
-from torch.amp import GradScaler, autocast
-from typing import Optional, Union
+
+try:
+    from torch.amp import GradScaler
+except ImportError:  # torch<2.3 keeps GradScaler under torch.cuda.amp
+    from torch.cuda.amp import GradScaler  # type: ignore[no-redef]
 
 from framework.contracts.types import Batch
 

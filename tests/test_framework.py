@@ -197,3 +197,71 @@ input_dim = 64
 
     exp_toml.unlink()
     model_toml.unlink()
+
+
+def test_dataloader_performance_options_are_configurable():
+    """DataLoader throughput options from config are applied."""
+    config = {
+        "experiment": {
+            "name": "test",
+            "class_names": ["A", "B"],
+        },
+        "data": {
+            "adapter": "dummy",
+            "num_samples": 16,
+            "input_dim": 8,
+            "batch_size": 4,
+            "num_workers": 2,
+            "pin_memory": True,
+            "drop_last": True,
+            "persistent_workers": True,
+            "prefetch_factor": 4,
+        },
+        "model": {
+            "name": "simple_net",
+            "input_dim": 8,
+        },
+        "task": {
+            "name": "classification",
+        },
+        "metrics": {
+            "params": {
+                "accuracy": {},
+            },
+        },
+    }
+
+    bundle = build_component_bundle(config, create_default_registries())
+
+    assert bundle.train_loader.pin_memory is True
+    assert bundle.train_loader.drop_last is True
+    assert bundle.train_loader.persistent_workers is True
+    assert bundle.train_loader.prefetch_factor == 4
+    assert bundle.val_loader.pin_memory is True
+    assert bundle.val_loader.drop_last is False
+    assert bundle.val_loader.persistent_workers is True
+    assert bundle.test_loader.prefetch_factor == 4
+
+
+def test_segmentation_overlap_metrics_do_not_sync_during_update(monkeypatch):
+    """Dice/IoU update should avoid CPU copies and scalar syncs in the batch loop."""
+    from framework.metrics.dice import DiceMetric
+    from framework.metrics.iou import IoUMetric
+
+    def fail_cpu(self):
+        raise AssertionError("metric update should not force tensors to CPU")
+
+    def fail_item(self):
+        raise AssertionError("metric update should not call Tensor.item()")
+
+    monkeypatch.setattr(torch.Tensor, "cpu", fail_cpu)
+    monkeypatch.setattr(torch.Tensor, "item", fail_item)
+
+    preds = torch.randn(1, 4, 2, 2, 2)
+    targets = torch.randint(0, 4, (1, 2, 2, 2))
+
+    dice = DiceMetric(num_classes=4)
+    iou = IoUMetric(num_classes=4)
+
+    dice.update(preds, targets)
+    iou.update(preds, targets)
