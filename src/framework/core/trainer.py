@@ -93,8 +93,12 @@ class Trainer:
         self.train_metrics.reset()
         total_loss = 0.0
         num_batches = 0
+        try:
+            total_batches = len(self.train_loader)
+        except TypeError:
+            total_batches = None
 
-        for batch in self.train_loader:
+        for batch_idx, batch in enumerate(self.train_loader, start=1):
             batch = move_batch_to_device(batch, self.device)
             self.optimizer.zero_grad()
 
@@ -126,8 +130,16 @@ class Trainer:
             targets = self.task.extract_targets(batch)
             self.train_metrics.update(preds, targets)
 
-            total_loss += loss.item()
+            batch_loss = loss.item()
+            total_loss += batch_loss
             num_batches += 1
+            total_batches_display = total_batches if total_batches is not None else "?"
+            print(
+                f"Epoch {epoch}/{self.settings.epochs} | "
+                f"train_batch {batch_idx}/{total_batches_display} | "
+                f"batch_loss={batch_loss:.4f}",
+                flush=True,
+            )
 
         avg_loss = total_loss / max(num_batches, 1)
         metrics = self.train_metrics.compute()

@@ -166,6 +166,51 @@ def test_trainer_runs_one_epoch(tmp_path):
     assert "accuracy_accuracy" in metrics  # prefixed by collection
 
 
+def test_trainer_prints_training_batch_progress(tmp_path, capsys):
+    """Training prints progress for each batch inside an epoch."""
+    model = SimpleNet(num_classes=3, input_dim=64)
+    task = ClassificationTask(num_classes=3, loss="bce")
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+    adapter = DummyDataAdapter(
+        num_samples=8,
+        num_classes=3,
+        input_dim=64,
+        val_ratio=0.0,
+        test_ratio=0.0,
+    )
+    adapter.prepare()
+    train_ds, val_ds, test_ds = adapter.get_splits()
+
+    from torch.utils.data import DataLoader
+
+    train_loader = DataLoader(train_ds, batch_size=4, collate_fn=adapter.collate_fn)
+    val_loader = DataLoader(val_ds, batch_size=4, collate_fn=adapter.collate_fn)
+    test_loader = DataLoader(test_ds, batch_size=4, collate_fn=adapter.collate_fn)
+
+    trainer = Trainer(
+        model=model,
+        task=task,
+        optimizer=optimizer,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        test_loader=test_loader,
+        train_metrics=MetricCollection([]),
+        val_metrics=MetricCollection([]),
+        test_metrics=MetricCollection([]),
+        settings=TrainerSettings(epochs=1, patience=5, device="cpu"),
+        checkpoint_manager=CheckpointManager(tmp_path / "ckpt", monitor="loss", mode="min"),
+        logger=NullExperimentLogger(),
+        run_dir=tmp_path,
+    )
+
+    trainer.train()
+
+    output = capsys.readouterr().out
+    assert "Epoch 1/1 | train_batch 1/2 | batch_loss=" in output
+    assert "Epoch 1/1 | train_batch 2/2 | batch_loss=" in output
+
+
 def test_config_loading():
     """Test loading merged config."""
     import tempfile
