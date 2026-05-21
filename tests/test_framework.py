@@ -438,6 +438,31 @@ def test_cg_gfm_positional_embedding_is_registered_before_forward():
     assert any(params["cg_gfm.pos_embed"] is p for p in optimizer_params)
 
 
+def test_frequency_guided_decoder_preserves_output_shape():
+    """Frequency-guided decoder should be drop-in shape compatible with the shared decoder."""
+    from models.dgcmfnet import FrequencyGuidedUp3d, SharedDecoder
+
+    decoder = SharedDecoder(base_ch=2, out_ch=4, decoder_type="frequency_guided")
+
+    assert len(decoder.ups) == 5
+    assert all(isinstance(up, FrequencyGuidedUp3d) for up in decoder.ups)
+
+    x = torch.randn(1, 64, 1, 1, 1)
+    skips = [
+        torch.randn(1, 2, 32, 32, 32),
+        torch.randn(1, 4, 16, 16, 16),
+        torch.randn(1, 8, 8, 8, 8),
+        torch.randn(1, 16, 4, 4, 4),
+        torch.randn(1, 32, 2, 2, 2),
+    ]
+
+    decoder.eval()
+    with torch.no_grad():
+        logits = decoder(x, skips)
+
+    assert logits.shape == (1, 4, 32, 32, 32)
+
+
 def test_brats_region_dice_uses_wt_tc_et_regions():
     """BraTS Dice should report WT, TC, and ET composite regions."""
     from framework.metrics.brats import BraTSRegionDiceMetric

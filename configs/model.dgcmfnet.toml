@@ -14,3 +14,5 @@ cg_gfm_num_layers = 2
 cg_gfm_patch_size = [1, 1, 1]
 cg_gfm_pos_grid_size = [4, 4, 4]
 dropout = 0.2
+decoder_type = "frequency_guided"
+decoder_frequency_kernel_size = 3

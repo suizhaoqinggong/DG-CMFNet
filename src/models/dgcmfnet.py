@@ -64,6 +64,56 @@ class Up3d(nn.Module):
         return self.conv(x)
 
 
+def _low_pass3d(x: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Local average filter that preserves spatial size."""
+    if kernel_size == 1:
+        return x
+
+    pad = kernel_size // 2
+    x = F.pad(x, (pad, pad, pad, pad, pad, pad), mode="replicate")
+    return F.avg_pool3d(x, kernel_size=kernel_size, stride=1)
+
+
+class FrequencyGuidedUp3d(nn.Module):
+    """Upsample with low-frequency semantic guidance for high-frequency skip detail."""
+
+    def __init__(self, in_ch: int, out_ch: int, frequency_kernel_size: int = 3) -> None:
+        super().__init__()
+        if frequency_kernel_size < 1 or frequency_kernel_size % 2 == 0:
+            raise ValueError("frequency_kernel_size must be a positive odd integer")
+
+        skip_ch = in_ch // 2
+        self.frequency_kernel_size = frequency_kernel_size
+        self.up = nn.ConvTranspose3d(in_ch, skip_ch, kernel_size=2, stride=2)
+        self.semantic_gate = nn.Conv3d(skip_ch, skip_ch, kernel_size=3, padding=1)
+        self.conv = DoubleConv3d(in_ch, out_ch)
+
+        # sigmoid(0) = 0.5, so skip_low + skip_high * (2 * gate) starts as the original skip.
+        nn.init.zeros_(self.semantic_gate.weight)
+        nn.init.zeros_(self.semantic_gate.bias)
+
+    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        x = self.up(x)
+        if x.shape[2:] != skip.shape[2:]:
+            x = F.interpolate(
+                x, size=skip.shape[2:], mode="trilinear", align_corners=False
+            )
+        if x.shape[1] != skip.shape[1]:
+            raise ValueError(
+                "FrequencyGuidedUp3d expects matching decoder/skip channels, "
+                f"got {x.shape[1]} and {skip.shape[1]}"
+            )
+
+        semantic_low = _low_pass3d(x, self.frequency_kernel_size)
+        skip_low = _low_pass3d(skip, self.frequency_kernel_size)
+        skip_high = skip - skip_low
+        guide = torch.sigmoid(self.semantic_gate(semantic_low))
+        skip = skip_low + skip_high * (2.0 * guide)
+
+        x = torch.cat([skip, x], dim=1)
+        return self.conv(x)
+
+
 # ---------------------------------------------------------------------------
 # FG-GIM: Fine-grained Graph Interaction Module
 # ---------------------------------------------------------------------------
@@ -489,15 +539,34 @@ class ModalityEncoder(nn.Module):
 class SharedDecoder(nn.Module):
     """U-Net style decoder with skip connections."""
 
-    def __init__(self, base_ch: int = 32, out_ch: int = 4) -> None:
+    def __init__(
+        self,
+        base_ch: int = 32,
+        out_ch: int = 4,
+        decoder_type: str = "standard",
+        frequency_kernel_size: int = 3,
+    ) -> None:
         super().__init__()
+        decoder_type = decoder_type.strip().lower()
         encoder_channels = [base_ch * (2**i) for i in range(5)]
         bottleneck_channels = base_ch * 32
         up_in_channels = [bottleneck_channels] + list(reversed(encoder_channels[1:]))
         up_out_channels = list(reversed(encoder_channels))
-        self.ups = nn.ModuleList(
-            [Up3d(in_ch, out_ch) for in_ch, out_ch in zip(up_in_channels, up_out_channels)]
-        )
+        if decoder_type == "standard":
+            self.ups = nn.ModuleList(
+                [Up3d(in_ch, out_ch) for in_ch, out_ch in zip(up_in_channels, up_out_channels)]
+            )
+        elif decoder_type == "frequency_guided":
+            self.ups = nn.ModuleList(
+                [
+                    FrequencyGuidedUp3d(in_ch, out_ch, frequency_kernel_size)
+                    for in_ch, out_ch in zip(up_in_channels, up_out_channels)
+                ]
+            )
+        else:
+            raise ValueError(
+                f"Unknown decoder_type '{decoder_type}'. Expected 'standard' or 'frequency_guided'."
+            )
         self.out_conv = nn.Conv3d(base_ch, out_ch, kernel_size=1)
 
     def forward(
@@ -535,6 +604,8 @@ class DGCMFNet(nn.Module):
         cg_gfm_patch_size: tuple[int, int, int] = (1, 1, 1),
         cg_gfm_pos_grid_size: tuple[int, int, int] = (4, 4, 4),
         dropout: float = 0.0,
+        decoder_type: str = "standard",
+        decoder_frequency_kernel_size: int = 3,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
@@ -586,7 +657,12 @@ class DGCMFNet(nn.Module):
         )
 
         # Shared decoder
-        self.decoder = SharedDecoder(base_ch=base_ch, out_ch=num_classes)
+        self.decoder = SharedDecoder(
+            base_ch=base_ch,
+            out_ch=num_classes,
+            decoder_type=decoder_type,
+            frequency_kernel_size=decoder_frequency_kernel_size,
+        )
 
     def forward(self, batch: Batch) -> ModelOutput:
         x = batch["signal"]  # [B, M, D, H, W]
