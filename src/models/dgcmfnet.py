@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from framework.contracts.types import Batch, ModelOutput
-
 
 # ---------------------------------------------------------------------------
 # Utility blocks
@@ -346,6 +344,7 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         in_channels: int,
         embed_dim: int = 256,
         patch_size: tuple[int, int, int] = (4, 4, 4),
+        pos_grid_size: tuple[int, int, int] = (4, 4, 4),
         num_heads: int = 8,
         num_layers: int = 2,
         num_modalities: int = 4,
@@ -354,15 +353,16 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         self.in_channels = in_channels
         self.embed_dim = embed_dim
         self.patch_size = patch_size
+        self.pos_grid_size = pos_grid_size
         self.num_modalities = num_modalities
 
         self.patch_embed = nn.ModuleList(
             [PatchEmbed3d(in_channels, embed_dim, patch_size) for _ in range(num_modalities)]
         )
 
-        # Learnable positional encoding (shared across modalities)
-        # We'll initialize it lazily based on sequence length
-        self.pos_embed: nn.Parameter | None = None
+        pos_tokens = num_modalities * math.prod(pos_grid_size)
+        self.pos_embed = nn.Parameter(torch.zeros(1, pos_tokens, embed_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
         self.transformer_blocks = nn.ModuleList(
             [TransformerEncoderBlock(embed_dim, num_heads) for _ in range(num_layers)]
@@ -372,6 +372,23 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         self.unpatch_proj = nn.Sequential(
             nn.Linear(embed_dim, in_channels * math.prod(patch_size)),
         )
+
+    def _position_embedding(
+        self,
+        grid_size: tuple[int, int, int],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        gd, gh, gw = self.pos_grid_size
+        td, th, tw = grid_size
+        pos = self.pos_embed.view(1, self.num_modalities, gd, gh, gw, self.embed_dim)
+
+        if (gd, gh, gw) != (td, th, tw):
+            pos = pos.squeeze(0).permute(0, 4, 1, 2, 3).contiguous()
+            pos = F.interpolate(pos, size=(td, th, tw), mode="trilinear", align_corners=False)
+            pos = pos.permute(0, 2, 3, 4, 1).contiguous().unsqueeze(0)
+
+        return pos.view(1, self.num_modalities * td * th * tw, self.embed_dim).to(device=device, dtype=dtype)
 
     def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
         """
@@ -406,13 +423,8 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         # Concatenate across modalities: [B, sum(N_m), E]
         tokens = torch.cat(tokens_list, dim=1)  # [B, M*N, E]
 
-        # Lazy init positional encoding
-        if self.pos_embed is None or self.pos_embed.shape[1] != tokens.shape[1]:
-            seq_len = tokens.shape[1]
-            self.pos_embed = nn.Parameter(torch.zeros(1, seq_len, self.embed_dim, device=device))
-            nn.init.trunc_normal_(self.pos_embed, std=0.02)
-
-        tokens = tokens + self.pos_embed
+        token_grid = (Dp // p_d, Hp // p_h, Wp // p_w)
+        tokens = tokens + self._position_embedding(token_grid, device=device, dtype=tokens.dtype)
 
         # Transformer blocks
         for block in self.transformer_blocks:
@@ -515,6 +527,7 @@ class DGCMFNet(nn.Module):
         cg_gfm_num_heads: int = 8,
         cg_gfm_num_layers: int = 2,
         cg_gfm_patch_size: tuple[int, int, int] = (4, 4, 4),
+        cg_gfm_pos_grid_size: tuple[int, int, int] = (4, 4, 4),
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
@@ -550,6 +563,7 @@ class DGCMFNet(nn.Module):
             in_channels=base_ch * 8,
             embed_dim=cg_gfm_embed_dim,
             patch_size=cg_gfm_patch_size,
+            pos_grid_size=cg_gfm_pos_grid_size,
             num_heads=cg_gfm_num_heads,
             num_layers=cg_gfm_num_layers,
             num_modalities=num_modalities,

@@ -12,8 +12,8 @@ from .registry import Registry
 
 def register_builtin_data_adapters(registry: Registry[DataAdapter]) -> None:
     """Register built-in data adapters."""
-    from data_adapters.dummy_adapter import DummyDataAdapter
     from data_adapters.brats_adapter import BraTSDataAdapter
+    from data_adapters.dummy_adapter import DummyDataAdapter
 
     registry.register("dummy", DummyDataAdapter)
     registry.register("brats", BraTSDataAdapter)
@@ -32,6 +32,7 @@ def register_builtin_metrics(registry: Registry[Metric]) -> None:
     """Register built-in metrics."""
     from framework.metrics.accuracy import AccuracyMetric
     from framework.metrics.auc import AUCMetric
+    from framework.metrics.brats import BraTSRegionDiceMetric, BraTSRegionHausdorffMetric
     from framework.metrics.dice import DiceMetric
     from framework.metrics.iou import IoUMetric
     from framework.metrics.precision_recall_f1 import PrecisionRecallF1Metric
@@ -41,6 +42,8 @@ def register_builtin_metrics(registry: Registry[Metric]) -> None:
     registry.register("precision_recall_f1", PrecisionRecallF1Metric)
     registry.register("dice", DiceMetric)
     registry.register("iou", IoUMetric)
+    registry.register("brats_dice", BraTSRegionDiceMetric)
+    registry.register("brats_hd", BraTSRegionHausdorffMetric)
 
 
 @dataclass(frozen=True)

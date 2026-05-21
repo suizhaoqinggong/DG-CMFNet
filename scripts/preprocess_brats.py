@@ -34,7 +34,7 @@ _MODALITY_SUFFIXES: dict[str, list[str]] = {
 }
 
 _SEG_SUFFIXES = ["truth.nii.gz", "seg.nii.gz"]
-LABEL_REMAP = {0: 0, 1: 1, 2: 2, 4: 3}
+LABEL_REMAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 3}
 
 
 def _extract_spacing(nii: nib.Nifti1Image) -> np.ndarray:

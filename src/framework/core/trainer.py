@@ -12,7 +12,7 @@ from torch import nn
 from torch.amp import autocast
 
 from framework.contracts.task import Task
-from framework.contracts.types import Batch, MetricResults
+from framework.contracts.types import MetricResults
 from framework.core.checkpoint import CheckpointManager
 from framework.core.device import build_grad_scaler, move_batch_to_device, resolve_device
 from framework.core.evaluator import Evaluator
@@ -75,7 +75,6 @@ class Trainer:
 
         self._scheduler = None
         if settings.lr_scheduler:
-            monitor_key = checkpoint_manager.monitor
             mode = checkpoint_manager.mode
             self._scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
                 optimizer,
@@ -205,6 +204,7 @@ class Trainer:
                 epoch=epoch,
                 metrics=val_metrics,
                 is_best=is_best,
+                monitor_value=monitor_value,
             )
 
             if self._scheduler is not None and monitor_value is not None:

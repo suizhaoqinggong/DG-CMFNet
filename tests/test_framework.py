@@ -1,11 +1,11 @@
 """Integration tests for the framework template."""
 
-import pytest
 import torch
 
+from data_adapters.dummy_adapter import DummyDataAdapter
 from framework.contracts.types import Batch
-from framework.core.trainer import Trainer, TrainerSettings
 from framework.core.checkpoint import CheckpointManager
+from framework.core.trainer import Trainer, TrainerSettings
 from framework.logging.structured_logger import NullExperimentLogger
 from framework.metrics.collection import MetricCollection
 from framework.registry.defaults import create_default_registries
@@ -13,7 +13,6 @@ from framework.registry.factories import (
     build_component_bundle,
     load_merged_experiment_config,
 )
-from data_adapters.dummy_adapter import DummyDataAdapter
 from models.simple_net import SimpleNet
 from tasks.classification import ClassificationTask
 
@@ -85,6 +84,98 @@ def test_focal_loss():
     assert loss.item() >= 0
 
 
+def test_uahl_focal_term_uses_target_class_probabilities():
+    """UAHL focal term should decrease when target-class probabilities improve."""
+    from framework.losses.uahl import UncertaintyAwareHybridLoss
+
+    loss_fn = UncertaintyAwareHybridLoss(num_classes=4, gamma=2.0)
+
+    targets = torch.tensor([[[[0, 2]]]])
+    targets_onehot = torch.nn.functional.one_hot(targets, num_classes=4).permute(0, 4, 1, 2, 3).float()
+    uniform_probs = torch.full((1, 4, 1, 1, 2), 0.25)
+    confident_probs = torch.tensor([[[[[0.90, 0.02]]], [[[0.04, 0.03]]], [[[0.03, 0.92]]], [[[0.03, 0.03]]]]])
+
+    assert loss_fn._focal_term(confident_probs, targets_onehot) < loss_fn._focal_term(uniform_probs, targets_onehot)
+
+
+def test_uahl_entropy_term_uses_standard_predictive_entropy():
+    """UAHL entropy should sum over classes before averaging voxels."""
+    from framework.losses.uahl import UncertaintyAwareHybridLoss
+
+    loss_fn = UncertaintyAwareHybridLoss(num_classes=4)
+    uniform_probs = torch.full((1, 4, 1, 1, 2), 0.25)
+
+    assert torch.isclose(loss_fn._entropy_term(uniform_probs), torch.log(torch.tensor(4.0)))
+
+
+def test_brats_label_remap_preserves_gli_label_3_as_et():
+    """BraTS GLI uses label 3 for ET, while older BraTS variants may use label 4."""
+    import numpy as np
+
+    from data_adapters.brats_adapter import BRATS_LABEL_REMAP
+    from scripts.preprocess_brats import _remap_labels
+
+    labels = np.array([0, 1, 2, 3, 4])
+
+    assert _remap_labels(labels).tolist() == [0, 1, 2, 3, 3]
+    assert BRATS_LABEL_REMAP[3] == 3
+
+
+def test_cg_gfm_positional_embedding_is_registered_before_forward():
+    """CG-GFM positional encoding must be optimized from the first step."""
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        base_ch=4,
+        fg_gim_embed_dim=16,
+        fg_gim_num_heads=4,
+        cg_gfm_embed_dim=32,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+    )
+
+    params = dict(model.named_parameters())
+    assert "cg_gfm.pos_embed" in params
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer_params = [p for group in optimizer.param_groups for p in group["params"]]
+    assert any(params["cg_gfm.pos_embed"] is p for p in optimizer_params)
+
+
+def test_brats_region_dice_uses_wt_tc_et_regions():
+    """BraTS Dice should report WT, TC, and ET composite regions."""
+    from framework.metrics.brats import BraTSRegionDiceMetric
+
+    targets = torch.tensor([[[[0, 1], [2, 3]], [[0, 1], [2, 3]]]])
+    preds = torch.nn.functional.one_hot(targets, num_classes=4).permute(0, 4, 1, 2, 3).float()
+
+    metric = BraTSRegionDiceMetric(num_classes=4)
+    metric.update(preds, targets)
+    results = metric.compute()
+
+    assert results["wt"] == 1.0
+    assert results["tc"] == 1.0
+    assert results["et"] == 1.0
+    assert results["mean"] == 1.0
+
+
+def test_brats_region_hausdorff_is_zero_for_exact_match():
+    """BraTS HD should be zero when WT, TC, and ET masks match exactly."""
+    from framework.metrics.brats import BraTSRegionHausdorffMetric
+
+    targets = torch.tensor([[[[0, 1], [2, 3]], [[0, 1], [2, 3]]]])
+    preds = torch.nn.functional.one_hot(targets, num_classes=4).permute(0, 4, 1, 2, 3).float()
+
+    metric = BraTSRegionHausdorffMetric(num_classes=4)
+    metric.update(preds, targets)
+    results = metric.compute()
+
+    assert results["wt"] == 0.0
+    assert results["tc"] == 0.0
+    assert results["et"] == 0.0
+    assert results["mean"] == 0.0
+
+
 def test_metric_collection():
     """Test metric collection computes and resets."""
     from framework.metrics.accuracy import AccuracyMetric
@@ -118,6 +209,22 @@ def test_checkpoint_manager(tmp_path):
     payload = manager.load()
     assert payload["epoch"] == 1
     assert payload["metrics"]["loss"] == 0.5
+
+
+def test_checkpoint_manager_tracks_explicit_monitor_value(tmp_path):
+    """Best checkpoint tracking should work when the saved metrics use an unprefixed key."""
+    ckpt_dir = tmp_path / "checkpoints"
+    manager = CheckpointManager(ckpt_dir, monitor="val_score", mode="max")
+
+    state = {"weight": torch.tensor([1.0])}
+    first_is_best = manager.is_improved(0.5)
+    manager.save(state, epoch=1, metrics={"score": 0.5}, is_best=first_is_best, monitor_value=0.5)
+
+    second_is_best = manager.is_improved(0.4)
+    manager.save(state, epoch=2, metrics={"score": 0.4}, is_best=second_is_best, monitor_value=0.4)
+
+    assert manager.load()["epoch"] == 1
+    assert manager.load(ckpt_dir / "last.pt")["epoch"] == 2
 
 
 def test_trainer_runs_one_epoch(tmp_path):

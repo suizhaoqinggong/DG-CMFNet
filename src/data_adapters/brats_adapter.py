@@ -7,9 +7,7 @@ Supports two data sources:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -21,7 +19,7 @@ from framework.contracts.types import Batch, Sample
 
 from .brats_augmentation import Compose, default_training_augmentation, default_validation_crop
 
-BRATS_LABEL_REMAP = {0: 0, 1: 1, 2: 2, 4: 3}
+BRATS_LABEL_REMAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 3}
 BRATS_MODALITIES = ["t1n", "t1c", "t2w", "t2f"]
 
 
@@ -121,7 +119,6 @@ class BraTSDatasetRaw(Dataset):
             volume = normalized
 
         if self.crop_to_brain:
-            mask = volume[0] > 0
             volume, seg = crop_to_nonzero(volume, seg)
 
         return volume, seg

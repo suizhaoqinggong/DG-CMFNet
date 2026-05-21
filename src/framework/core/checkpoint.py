@@ -37,6 +37,7 @@ class CheckpointManager:
         epoch: int,
         metrics: dict[str, float],
         is_best: bool = False,
+        monitor_value: float | None = None,
     ) -> None:
         """Save a checkpoint."""
         payload = {
@@ -48,9 +49,9 @@ class CheckpointManager:
         torch.save(payload, last_path)
 
         if is_best:
-            monitor_value = metrics.get(self.monitor)
-            if monitor_value is not None:
-                self._best_value = monitor_value
+            best_value = monitor_value if monitor_value is not None else metrics.get(self.monitor)
+            if best_value is not None:
+                self._best_value = best_value
             best_path = self.checkpoint_dir / "best.pt"
             torch.save(payload, best_path)
             self._best_path = best_path
