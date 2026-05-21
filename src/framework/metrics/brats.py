@@ -34,48 +34,41 @@ def _numpy_region_mask(labels: np.ndarray, classes: tuple[int, ...]) -> np.ndarr
 
 
 class BraTSRegionDiceMetric:
-    """Dice for BraTS WT, TC, and ET composite regions."""
+    """Per-case mean Dice for BraTS WT, TC, and ET composite regions."""
 
     name = "brats_dice"
     higher_is_better = True
 
     def __init__(self, smooth: float = 1e-6, **kwargs: Any) -> None:
         self.smooth = smooth
-        self._intersection: torch.Tensor | None = None
-        self._union: torch.Tensor | None = None
+        self._per_case_dice: dict[str, list[float]] = {name: [] for name in BRATS_REGIONS}
 
     def update(self, preds: Predictions, targets: Targets) -> None:
-        preds = preds.detach()
+        pred_labels = torch.argmax(preds.detach(), dim=1)
         targets = targets.detach()
-        pred_labels = torch.argmax(preds, dim=1)
 
-        if self._intersection is None:
-            self._intersection = torch.zeros(len(BRATS_REGIONS), device=preds.device)
-            self._union = torch.zeros(len(BRATS_REGIONS), device=preds.device)
-
-        assert self._union is not None
-
-        for idx, classes in enumerate(BRATS_REGIONS.values()):
-            pred_mask = _torch_region_mask(pred_labels, classes).float()
-            target_mask = _torch_region_mask(targets, classes).float()
-            self._intersection[idx] += (pred_mask * target_mask).sum()
-            self._union[idx] += (pred_mask + target_mask).sum()
+        for pred_case, target_case in zip(pred_labels, targets):
+            for name, classes in BRATS_REGIONS.items():
+                pred_mask = _torch_region_mask(pred_case, classes).float()
+                target_mask = _torch_region_mask(target_case, classes).float()
+                intersection = (pred_mask * target_mask).sum()
+                union = (pred_mask + target_mask).sum()
+                dice = (2.0 * intersection + self.smooth) / (union + self.smooth)
+                self._per_case_dice[name].append(float(dice))
 
     def compute(self) -> MetricResults:
-        if self._intersection is None or self._union is None:
-            return {**{name: 0.0 for name in BRATS_REGIONS}, "mean": 0.0}
-
-        dice = (2.0 * self._intersection + self.smooth) / (self._union + self.smooth)
-        results: MetricResults = {
-            name: scalar_metric_value(dice[idx])
-            for idx, name in enumerate(BRATS_REGIONS)
-        }
-        results["mean"] = scalar_metric_value(dice.mean())
+        results: MetricResults = {}
+        region_means = []
+        for name in BRATS_REGIONS:
+            vals = self._per_case_dice[name]
+            region_mean = sum(vals) / len(vals) if vals else 0.0
+            results[name] = scalar_metric_value(region_mean)
+            region_means.append(region_mean)
+        results["mean"] = scalar_metric_value(sum(region_means) / len(region_means))
         return results
 
     def reset(self) -> None:
-        self._intersection = None
-        self._union = None
+        self._per_case_dice = {name: [] for name in BRATS_REGIONS}
 
 
 class BraTSRegionHausdorffMetric:

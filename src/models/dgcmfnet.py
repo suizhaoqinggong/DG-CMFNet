@@ -96,13 +96,13 @@ class FineGrainedGraphInteractionModule(nn.Module):
         self.in_channels = in_channels
         self.embed_dim = embed_dim
         self.num_heads = num_heads
-        self.pool_size = pool_size
-        self.num_nodes = pool_size[0] * pool_size[1] * pool_size[2]
+        self.pool_size = tuple(pool_size)
+        self.num_nodes = math.prod(self.pool_size)
 
         # Default window: if not given, use pool_size (i.e. dense spatial graph).
         # The paper calls for a *sparse* neighbourhood, so providing a value
         # smaller than pool_size is the intended usage.
-        self.window_size = window_size or pool_size
+        self.window_size = tuple(window_size) if window_size is not None else self.pool_size
 
         # ---- Shared projection  W : C → E  (Eq 3) ----
         self.W = nn.Linear(in_channels, embed_dim, bias=False)
@@ -348,6 +348,7 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         num_heads: int = 8,
         num_layers: int = 2,
         num_modalities: int = 4,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -365,7 +366,7 @@ class CoarseGrainedGlobalFusionModule(nn.Module):
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
         self.transformer_blocks = nn.ModuleList(
-            [TransformerEncoderBlock(embed_dim, num_heads) for _ in range(num_layers)]
+            [TransformerEncoderBlock(embed_dim, num_heads, dropout=dropout) for _ in range(num_layers)]
         )
 
         # Project back to spatial feature maps
@@ -463,21 +464,22 @@ class ModalityEncoder(nn.Module):
 
     def __init__(self, in_ch: int = 1, base_ch: int = 32) -> None:
         super().__init__()
-        self.enc0 = Down3d(in_ch, base_ch)       # -> base_ch
-        self.enc1 = Down3d(base_ch, base_ch * 2)  # -> base_ch*2
-        self.enc2 = Down3d(base_ch * 2, base_ch * 4)  # -> base_ch*4
-        self.bottleneck = DoubleConv3d(base_ch * 4, base_ch * 8)  # -> base_ch*8
+        self.encoder_channels = [base_ch * (2**i) for i in range(5)]
+        down_blocks = []
+        current_ch = in_ch
+        for out_ch in self.encoder_channels:
+            down_blocks.append(Down3d(current_ch, out_ch))
+            current_ch = out_ch
+        self.downs = nn.ModuleList(down_blocks)
+        self.bottleneck_channels = base_ch * 32
+        self.bottleneck = DoubleConv3d(current_ch, self.bottleneck_channels)
 
     def forward(self, x: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor]:
         skips: list[torch.Tensor] = []
-        s0, x = self.enc0(x)
-        skips.append(s0)
-        s1, x = self.enc1(x)
-        skips.append(s1)
-        s2, x = self.enc2(x)
-        skips.append(s2)
-        x = self.bottleneck(x)
-        return skips, x
+        for down in self.downs:
+            skip, x = down(x)
+            skips.append(skip)
+        return skips, self.bottleneck(x)
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +491,13 @@ class SharedDecoder(nn.Module):
 
     def __init__(self, base_ch: int = 32, out_ch: int = 4) -> None:
         super().__init__()
-        # Input from bottleneck (after fusion): base_ch*8 * M (concatenated modalities)
-        # Actually after fusion we keep per-modality features, then fuse at decoder input
-        self.up0 = Up3d(base_ch * 8, base_ch * 4)
-        self.up1 = Up3d(base_ch * 4, base_ch * 2)
-        self.up2 = Up3d(base_ch * 2, base_ch)
+        encoder_channels = [base_ch * (2**i) for i in range(5)]
+        bottleneck_channels = base_ch * 32
+        up_in_channels = [bottleneck_channels] + list(reversed(encoder_channels[1:]))
+        up_out_channels = list(reversed(encoder_channels))
+        self.ups = nn.ModuleList(
+            [Up3d(in_ch, out_ch) for in_ch, out_ch in zip(up_in_channels, up_out_channels)]
+        )
         self.out_conv = nn.Conv3d(base_ch, out_ch, kernel_size=1)
 
     def forward(
@@ -501,9 +505,10 @@ class SharedDecoder(nn.Module):
         x: torch.Tensor,
         skips: list[torch.Tensor],
     ) -> torch.Tensor:
-        x = self.up0(x, skips[2])
-        x = self.up1(x, skips[1])
-        x = self.up2(x, skips[0])
+        if len(skips) != len(self.ups):
+            raise ValueError(f"Expected {len(self.ups)} skip tensors, got {len(skips)}")
+        for up, skip in zip(self.ups, reversed(skips)):
+            x = up(x, skip)
         return self.out_conv(x)
 
 
@@ -522,57 +527,61 @@ class DGCMFNet(nn.Module):
         fg_gim_stages: list[int] | None = None,
         fg_gim_embed_dim: int = 64,
         fg_gim_num_heads: int = 4,
+        fg_gim_pool_size: tuple[int, int, int] = (4, 4, 4),
         fg_gim_window_size: tuple[int, int, int] | None = None,
         cg_gfm_embed_dim: int = 256,
         cg_gfm_num_heads: int = 8,
         cg_gfm_num_layers: int = 2,
-        cg_gfm_patch_size: tuple[int, int, int] = (4, 4, 4),
+        cg_gfm_patch_size: tuple[int, int, int] = (1, 1, 1),
         cg_gfm_pos_grid_size: tuple[int, int, int] = (4, 4, 4),
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.num_modalities = num_modalities
         self.base_ch = base_ch
+        self.encoder_channels = [base_ch * (2**i) for i in range(5)]
+        self.bottleneck_channels = base_ch * 32
 
         # Modality-independent encoders
         self.encoders = nn.ModuleList(
             [ModalityEncoder(in_ch=1, base_ch=base_ch) for _ in range(num_modalities)]
         )
 
-        # FG-GIM applied at selected encoder stages
-        # We apply it after stages 1 and 2 (indices 1, 2 in skip list)
-        stages = fg_gim_stages or [1, 2]
+        # FG-GIM is applied to every encoder skip by default.
+        stages = list(range(len(self.encoder_channels))) if fg_gim_stages is None else list(fg_gim_stages)
         self.fg_gim_stages = stages
-        channels_at_stage = {
-            0: base_ch,
-            1: base_ch * 2,
-            2: base_ch * 4,
-        }
+        channels_at_stage = {stage: ch for stage, ch in enumerate(self.encoder_channels)}
         self.fg_gims = nn.ModuleDict()
         for stage in stages:
+            if stage not in channels_at_stage:
+                raise ValueError(f"Invalid FG-GIM stage {stage}; expected one of {sorted(channels_at_stage)}")
             ch = channels_at_stage[stage]
             self.fg_gims[str(stage)] = FineGrainedGraphInteractionModule(
                 in_channels=ch,
                 embed_dim=fg_gim_embed_dim,
                 num_heads=fg_gim_num_heads,
+                pool_size=fg_gim_pool_size,
                 window_size=fg_gim_window_size,
+                dropout=dropout,
             )
 
         # CG-GFM at bottleneck
         self.cg_gfm = CoarseGrainedGlobalFusionModule(
-            in_channels=base_ch * 8,
+            in_channels=self.bottleneck_channels,
             embed_dim=cg_gfm_embed_dim,
             patch_size=cg_gfm_patch_size,
             pos_grid_size=cg_gfm_pos_grid_size,
             num_heads=cg_gfm_num_heads,
             num_layers=cg_gfm_num_layers,
             num_modalities=num_modalities,
+            dropout=dropout,
         )
 
         # Fusion: combine modality features before decoder
         self.bottleneck_fusion = nn.Sequential(
-            nn.Conv3d(base_ch * 8 * num_modalities, base_ch * 8, kernel_size=1, bias=False),
-            nn.BatchNorm3d(base_ch * 8),
+            nn.Conv3d(self.bottleneck_channels * num_modalities, self.bottleneck_channels, kernel_size=1, bias=False),
+            nn.BatchNorm3d(self.bottleneck_channels),
             nn.ReLU(inplace=True),
         )
 

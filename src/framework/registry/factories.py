@@ -18,6 +18,7 @@ from framework.metrics.collection import (
     SplitMetricCollections,
     build_split_metric_collections,
 )
+from framework.core.distributed import DistributedContext
 
 from .defaults import RegistryBundle, create_default_registries
 
@@ -83,6 +84,7 @@ class ComponentBundle:
 def build_component_bundle(
     config: dict[str, Any],
     registries: RegistryBundle,
+    distributed_context: DistributedContext | None = None,
 ) -> ComponentBundle:
     """Build a component bundle from merged config."""
     from torch.utils.data import DataLoader
@@ -109,6 +111,7 @@ def build_component_bundle(
         "prefetch_factor",
     }
     data_kwargs = {k: v for k, v in data_section.items() if k not in _dl_keys}
+    data_kwargs.setdefault("seed", seed)
     data_adapter = registries.data_adapters.create(data_adapter_name, **data_kwargs)
     data_adapter.prepare()
 
@@ -130,24 +133,21 @@ def build_component_bundle(
     if prefetch_factor is not None:
         loader_kwargs["prefetch_factor"] = prefetch_factor
 
-    train_loader = DataLoader(
-        train_ds,
-        shuffle=True,
-        drop_last=drop_last,
-        **loader_kwargs,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        shuffle=False,
-        drop_last=False,
-        **loader_kwargs,
-    )
-    test_loader = DataLoader(
-        test_ds,
-        shuffle=False,
-        drop_last=False,
-        **loader_kwargs,
-    )
+    train_sampler = None
+    if distributed_context is not None and distributed_context.enabled:
+        from torch.utils.data.distributed import DistributedSampler
+
+        train_sampler = DistributedSampler(
+            train_ds,
+            num_replicas=distributed_context.world_size,
+            rank=distributed_context.rank,
+            shuffle=True,
+            seed=seed,
+        )
+
+    train_loader = DataLoader(train_ds, shuffle=train_sampler is None, sampler=train_sampler, **loader_kwargs)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+    test_loader = DataLoader(test_ds, shuffle=False, **loader_kwargs)
 
     # --- Model ---
     model_section = config.get("model", {})
@@ -192,7 +192,8 @@ def build_component_bundle(
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     elif optim_name.lower() == "sgd":
         momentum = float(optim_section.get("momentum", 0.9))
-        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
+        nesterov = bool(optim_section.get("nesterov", False))
+        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov)
     else:
         raise ValueError(f"Unknown optimizer: {optim_name}")
 

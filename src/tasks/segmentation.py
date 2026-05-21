@@ -42,6 +42,10 @@ class SegmentationTask(Task):
             from torch.nn import CrossEntropyLoss
 
             self.loss_fn = CrossEntropyLoss()
+        elif loss == "dc_and_ce":
+            from framework.losses.dc_and_ce import DcAndCeLoss
+
+            self.loss_fn = DcAndCeLoss()
         else:
             raise ValueError(f"Unknown segmentation loss: {loss}")
 

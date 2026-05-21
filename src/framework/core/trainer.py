@@ -10,12 +10,19 @@ from typing import Any
 import torch
 from torch import nn
 from torch.amp import autocast
+from torch.nn.parallel import DistributedDataParallel
 
 from framework.contracts.task import Task
-from framework.contracts.types import MetricResults
+from framework.contracts.types import Batch, MetricResults
 from framework.core.checkpoint import CheckpointManager
 from framework.core.device import build_grad_scaler, move_batch_to_device, resolve_device
+from framework.core.distributed import DistributedContext, average_metric_dict
 from framework.core.evaluator import Evaluator
+from framework.core.loss_components import (
+    add_averaged_loss_components,
+    ordered_loss_component_keys,
+    update_loss_component_sums,
+)
 from framework.core.seed import set_global_seed
 from framework.logging.structured_logger import ExperimentLogger, NullExperimentLogger
 from framework.metrics.collection import MetricCollection
@@ -32,8 +39,10 @@ class TrainerSettings:
     grad_clip_norm: float | None = None
     seed: int = 42
     lr_scheduler: bool = False
+    lr_scheduler_type: str = "reduce_on_plateau"
     lr_scheduler_factor: float = 0.5
     lr_scheduler_patience: int = 10
+    lr_scheduler_power: float = 0.9
 
 
 class Trainer:
@@ -54,6 +63,7 @@ class Trainer:
         checkpoint_manager: CheckpointManager,
         logger: ExperimentLogger | None = None,
         run_dir: Path | None = None,
+        distributed_context: DistributedContext | None = None,
     ) -> None:
         self.model = model
         self.task = task
@@ -69,22 +79,62 @@ class Trainer:
         self.logger = logger or NullExperimentLogger()
         self.run_dir = run_dir or Path(".")
 
-        self.device = resolve_device(settings.device)
+        self.distributed_context = distributed_context
+        self.device = distributed_context.device if distributed_context is not None else resolve_device(settings.device)
+        self.is_main_process = distributed_context.is_main_process if distributed_context is not None else True
+        if not self.is_main_process:
+            self.logger = NullExperimentLogger()
+
         self.model.to(self.device)
+        if distributed_context is not None and distributed_context.enabled:
+            if self.device.type == "cuda":
+                self.model = DistributedDataParallel(
+                    self.model,
+                    device_ids=[self.device.index],
+                    output_device=self.device.index,
+                )
+            else:
+                self.model = DistributedDataParallel(self.model)
         self.scaler = build_grad_scaler(settings.amp)
 
         self._scheduler = None
         if settings.lr_scheduler:
-            mode = checkpoint_manager.mode
-            self._scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                optimizer,
-                mode=mode,
-                factor=settings.lr_scheduler_factor,
-                patience=settings.lr_scheduler_patience,
-            )
+            if settings.lr_scheduler_type == "poly":
+                initial_lr = optimizer.param_groups[0]["lr"]
+                max_epoch = settings.epochs
+                power = settings.lr_scheduler_power
+
+                def poly_lr_lambda(epoch: int) -> float:
+                    return (1 - (epoch - 1) / max_epoch) ** power
+
+                self._scheduler = torch.optim.lr_scheduler.LambdaLR(
+                    optimizer, lr_lambda=poly_lr_lambda
+                )
+            else:
+                monitor_key = checkpoint_manager.monitor
+                mode = checkpoint_manager.mode
+                self._scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                    optimizer,
+                    mode=mode,
+                    factor=settings.lr_scheduler_factor,
+                    patience=settings.lr_scheduler_patience,
+                )
 
         self._best_val_metrics: MetricResults = {}
         self._start_epoch = 1
+
+    def _print(self, message: str) -> None:
+        if self.is_main_process:
+            print(message)
+
+    def _model_state_dict(self) -> dict[str, object]:
+        if isinstance(self.model, DistributedDataParallel):
+            return self.model.module.state_dict()
+        return self.model.state_dict()
+
+    def _load_model_state_dict(self, state_dict: dict[str, object]) -> None:
+        target = self.model.module if isinstance(self.model, DistributedDataParallel) else self.model
+        target.load_state_dict(state_dict)
 
     def _run_epoch(self, epoch: int) -> dict[str, float]:
         """Run one training epoch."""
@@ -92,12 +142,12 @@ class Trainer:
         self.train_metrics.reset()
         total_loss = 0.0
         num_batches = 0
-        try:
-            total_batches = len(self.train_loader)
-        except TypeError:
-            total_batches = None
+        total_batches = len(self.train_loader)
+        component_totals: dict[str, float] = {}
+        component_counts: dict[str, int] = {}
+        log_every = max(1, total_batches // 10)
 
-        for batch_idx, batch in enumerate(self.train_loader, start=1):
+        for batch in self.train_loader:
             batch = move_batch_to_device(batch, self.device)
             self.optimizer.zero_grad()
 
@@ -125,24 +175,26 @@ class Trainer:
                     )
                 self.optimizer.step()
 
+            update_loss_component_sums(self.task, component_totals, component_counts)
             preds = self.task.postprocess_outputs(outputs)
             targets = self.task.extract_targets(batch)
             self.train_metrics.update(preds, targets)
 
-            batch_loss = loss.item()
-            total_loss += batch_loss
+            total_loss += loss.item()
             num_batches += 1
-            total_batches_display = total_batches if total_batches is not None else "?"
-            print(
-                f"Epoch {epoch}/{self.settings.epochs} | "
-                f"train_batch {batch_idx}/{total_batches_display} | "
-                f"batch_loss={batch_loss:.4f}",
-                flush=True,
-            )
+
+            if num_batches % log_every == 0:
+                self._print(
+                    f"  Epoch {epoch:3d} [{num_batches:4d}/{total_batches:4d}] "
+                    f"loss={loss.item():.4f}"
+                )
 
         avg_loss = total_loss / max(num_batches, 1)
         metrics = self.train_metrics.compute()
         metrics["loss"] = avg_loss
+        add_averaged_loss_components(metrics, component_totals, component_counts)
+        if self.distributed_context is not None:
+            metrics = average_metric_dict(metrics, self.distributed_context)
         return metrics
 
     def train(self) -> MetricResults:
@@ -157,30 +209,62 @@ class Trainer:
             self.settings.amp,
         )
 
+        # ── CUDA warmup: force kernel compilation before the first epoch ──
+        self._print("Warming up CUDA kernels (first forward+backward pass)...")
+        device_type = str(self.device).split(":")[0]
+        warmup_batch = next(iter(self.train_loader))
+        warmup_batch = move_batch_to_device(warmup_batch, self.device)
+        self.optimizer.zero_grad()
+        with autocast(device_type=device_type, enabled=self.settings.amp):
+            warmup_out = self.model(warmup_batch)
+            warmup_loss = self.task.compute_loss(warmup_out, warmup_batch)
+        if self.scaler is not None:
+            self.scaler.scale(warmup_loss).backward()
+        else:
+            warmup_loss.backward()
+        self.optimizer.zero_grad()
+        if device_type == "cuda":
+            torch.cuda.synchronize()
+        self._print("CUDA warmup complete, starting training...")
+
         epochs_no_improve = 0
         best_monitor_value = None
 
         metrics_log_path = self.run_dir / "metrics.jsonl"
 
         for epoch in range(self._start_epoch, self.settings.epochs + 1):
+            sampler = getattr(self.train_loader, "sampler", None)
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+
             train_metrics = self._run_epoch(epoch)
             val_loss, val_metrics = evaluator.evaluate(self.val_loader)
+            if self.distributed_context is not None:
+                val_metrics = average_metric_dict(val_metrics, self.distributed_context)
 
             # Log metrics
             self.logger.log_metrics({f"train/{k}": v for k, v in train_metrics.items()}, epoch)
             self.logger.log_metrics({f"val/{k}": v for k, v in val_metrics.items()}, epoch)
 
             # Console output
-            print(
+            console_parts = [
                 f"Epoch {epoch}/{self.settings.epochs} | "
-                f"train_loss={train_metrics['loss']:.4f} | "
-                f"val_loss={val_loss:.4f}"
-            )
+                f"train_loss={train_metrics['loss']:.4f}",
+                f"val_loss={val_loss:.4f}",
+            ]
+            loss_component_keys = ordered_loss_component_keys({**train_metrics, **val_metrics})
+            for key in loss_component_keys:
+                if key in train_metrics:
+                    console_parts.append(f"train_{key}={train_metrics[key]:.4f}")
+                if key in val_metrics:
+                    console_parts.append(f"val_{key}={val_metrics[key]:.4f}")
+            self._print(" | ".join(console_parts))
 
             # JSONL log
-            with open(metrics_log_path, "a") as f:
-                json.dump({"epoch": epoch, "train": train_metrics, "val": val_metrics}, f)
-                f.write("\n")
+            if self.is_main_process:
+                with open(metrics_log_path, "a") as f:
+                    json.dump({"epoch": epoch, "train": train_metrics, "val": val_metrics}, f)
+                    f.write("\n")
 
             # Checkpointing
             monitor_key = self.checkpoint_manager.monitor
@@ -199,30 +283,34 @@ class Trainer:
                 is_best = False
                 epochs_no_improve += 1
 
-            self.checkpoint_manager.save(
-                self.model.state_dict(),
-                epoch=epoch,
-                metrics=val_metrics,
-                is_best=is_best,
-                monitor_value=monitor_value,
-            )
+            if self.is_main_process:
+                self.checkpoint_manager.save(
+                    self._model_state_dict(),
+                    epoch=epoch,
+                    metrics=val_metrics,
+                    is_best=is_best,
+                    monitor_value=monitor_value,
+                )
 
-            if self._scheduler is not None and monitor_value is not None:
-                self._scheduler.step(monitor_value)
+            if self._scheduler is not None:
+                if isinstance(self._scheduler, torch.optim.lr_scheduler.LambdaLR):
+                    self._scheduler.step()
+                elif monitor_value is not None:
+                    self._scheduler.step(monitor_value)
 
             # Early stopping
             if epochs_no_improve >= self.settings.patience:
-                print(f"Early stopping at epoch {epoch} (no improvement for {self.settings.patience} epochs)")
+                self._print(f"Early stopping at epoch {epoch} (no improvement for {self.settings.patience} epochs)")
                 break
 
-        print(f"Training complete. Best val metric: {best_monitor_value}")
+        self._print(f"Training complete. Best val metric: {best_monitor_value}")
         return self._best_val_metrics
 
     def validate(self, checkpoint_path: str | None = None) -> MetricResults:
         """Run validation."""
         if checkpoint_path is not None:
             payload = self.checkpoint_manager.load(checkpoint_path)
-            self.model.load_state_dict(payload["state_dict"])
+            self._load_model_state_dict(payload["state_dict"])
         evaluator = Evaluator(
             self.model,
             self.task,
@@ -231,14 +319,16 @@ class Trainer:
             self.settings.amp,
         )
         _, metrics = evaluator.evaluate(self.val_loader)
-        print(f"Validation metrics: {metrics}")
+        if self.distributed_context is not None:
+            metrics = average_metric_dict(metrics, self.distributed_context)
+        self._print(f"Validation metrics: {metrics}")
         return metrics
 
     def test(self, checkpoint_path: str | None = None) -> MetricResults:
         """Run test evaluation."""
         if checkpoint_path is not None:
             payload = self.checkpoint_manager.load(checkpoint_path)
-            self.model.load_state_dict(payload["state_dict"])
+            self._load_model_state_dict(payload["state_dict"])
         evaluator = Evaluator(
             self.model,
             self.task,
@@ -247,7 +337,9 @@ class Trainer:
             self.settings.amp,
         )
         _, metrics = evaluator.evaluate(self.test_loader)
-        print(f"Test metrics: {metrics}")
+        if self.distributed_context is not None:
+            metrics = average_metric_dict(metrics, self.distributed_context)
+        self._print(f"Test metrics: {metrics}")
         return metrics
 
     def fit(self) -> MetricResults:

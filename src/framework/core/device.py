@@ -16,12 +16,17 @@ def resolve_device(device_spec: Optional[str]) -> torch.device:
     """Resolve device string to torch.device."""
     if device_spec is None or device_spec == "auto":
         if torch.cuda.is_available():
-            return torch.device("cuda")
+            device = torch.device("cuda")
         elif torch.backends.mps.is_available():
-            return torch.device("mps")
+            device = torch.device("mps")
         else:
-            return torch.device("cpu")
-    return torch.device(device_spec)
+            device = torch.device("cpu")
+    else:
+        device = torch.device(device_spec)
+
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    return device
 
 
 def build_grad_scaler(enabled: bool) -> Optional[GradScaler]:

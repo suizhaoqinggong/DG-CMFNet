@@ -7,7 +7,10 @@ Supports two data sources:
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -21,6 +24,46 @@ from .brats_augmentation import Compose, default_training_augmentation, default_
 
 BRATS_LABEL_REMAP = {0: 0, 1: 1, 2: 2, 3: 3, 4: 3}
 BRATS_MODALITIES = ["t1n", "t1c", "t2w", "t2f"]
+BRATS_SUBJECT_SUFFIX_RE = re.compile(r"-\d{3}$")
+
+
+def brats_subject_id(case_id: str) -> str:
+    """Return the subject-level id shared by BraTS -000/-001 case variants."""
+    return BRATS_SUBJECT_SUFFIX_RE.sub("", case_id)
+
+
+def split_case_ids_by_subject(
+    case_ids: list[str],
+    val_ratio: float,
+    test_ratio: float,
+    seed: int,
+) -> tuple[list[str], list[str], list[str]]:
+    """Split case ids by subject group so related variants cannot cross splits."""
+    if val_ratio < 0 or test_ratio < 0 or val_ratio + test_ratio >= 1:
+        raise ValueError("val_ratio and test_ratio must be non-negative and sum to less than 1")
+
+    subject_groups: dict[str, list[str]] = {}
+    for case_id in sorted(case_ids):
+        subject_groups.setdefault(brats_subject_id(case_id), []).append(case_id)
+
+    subject_ids = sorted(subject_groups)
+    rng = np.random.default_rng(seed)
+    indices = np.arange(len(subject_ids))
+    rng.shuffle(indices)
+    shuffled_subjects = [subject_ids[i] for i in indices]
+
+    n_test = int(len(shuffled_subjects) * test_ratio)
+    n_val = int(len(shuffled_subjects) * val_ratio)
+    n_train = len(shuffled_subjects) - n_val - n_test
+
+    def expand(subjects: list[str]) -> list[str]:
+        return [case_id for subject_id in subjects for case_id in subject_groups[subject_id]]
+
+    return (
+        expand(shuffled_subjects[:n_train]),
+        expand(shuffled_subjects[n_train : n_train + n_val]),
+        expand(shuffled_subjects[n_train + n_val :]),
+    )
 
 
 def load_nifti(path: str | Path) -> np.ndarray:
@@ -119,6 +162,7 @@ class BraTSDatasetRaw(Dataset):
             volume = normalized
 
         if self.crop_to_brain:
+            mask = volume[0] > 0
             volume, seg = crop_to_nonzero(volume, seg)
 
         return volume, seg
@@ -238,18 +282,12 @@ class BraTSDataAdapter(DataAdapter):
         if not case_ids:
             raise ValueError(f"No case directories found in {root}")
 
-        rng = np.random.default_rng(self.seed)
-        indices = np.arange(len(case_ids))
-        rng.shuffle(indices)
-        shuffled_cases = [case_ids[i] for i in indices]
-
-        n_test = int(len(shuffled_cases) * self.test_ratio)
-        n_val = int(len(shuffled_cases) * self.val_ratio)
-        n_train = len(shuffled_cases) - n_val - n_test
-
-        train_cases = shuffled_cases[:n_train]
-        val_cases = shuffled_cases[n_train : n_train + n_val]
-        test_cases = shuffled_cases[n_train + n_val :]
+        train_cases, val_cases, test_cases = split_case_ids_by_subject(
+            case_ids=case_ids,
+            val_ratio=self.val_ratio,
+            test_ratio=self.test_ratio,
+            seed=self.seed,
+        )
 
         if self.use_preprocessed:
             pp_dir = self.preprocessed_dir or self.root_dir

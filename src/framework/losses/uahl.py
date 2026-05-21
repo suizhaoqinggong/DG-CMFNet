@@ -30,6 +30,7 @@ class UncertaintyAwareHybridLoss(nn.Module):
         self.gamma = gamma
         self.epsilon = epsilon
         self.ignore_index = ignore_index
+        self._last_components: dict[str, float] = {}
 
     def _dice_loss(
         self,
@@ -64,6 +65,10 @@ class UncertaintyAwareHybridLoss(nn.Module):
         probs_clamped = torch.clamp(probs, min=self.epsilon, max=1.0 - self.epsilon)
         entropy = -(probs_clamped * torch.log(probs_clamped)).sum(dim=1)
         return entropy.mean()
+
+    def get_last_components(self) -> dict[str, float]:
+        """Return the raw component values from the latest forward pass."""
+        return dict(self._last_components)
 
     def forward(
         self,
@@ -109,5 +114,10 @@ class UncertaintyAwareHybridLoss(nn.Module):
         loss_focal = self._focal_term(probs, targets_onehot)
         loss_entropy = self._entropy_term(probs)
 
+        self._last_components = {
+            "loss_dice": float(loss_dice.detach().item()),
+            "loss_focal": float(loss_focal.detach().item()),
+            "loss_entropy": float(loss_entropy.detach().item()),
+        }
         total = loss_dice + self.lambda_alpha * loss_focal + self.lambda_beta * loss_entropy
         return total

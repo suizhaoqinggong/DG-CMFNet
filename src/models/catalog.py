@@ -6,6 +6,7 @@ from framework.contracts.model import ModelAdapter
 from framework.registry.registry import Registry
 
 from .dgcmfnet import DGCMFNet
+from .nnformer_adapter import NnFormerAdapter
 from .simple_net import SimpleNet
 
 ModelFactory = type[ModelAdapter]
@@ -13,6 +14,7 @@ ModelFactory = type[ModelAdapter]
 MODEL_REGISTRY_TABLE: dict[str, ModelFactory] = {
     "simple_net": cast(ModelFactory, SimpleNet),
     "dgcmfnet": cast(ModelFactory, DGCMFNet),
+    "nnformer": cast(ModelFactory, NnFormerAdapter),
 }
 
 

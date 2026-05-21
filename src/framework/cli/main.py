@@ -6,13 +6,17 @@ import argparse
 from pathlib import Path
 
 from framework.core.checkpoint import CheckpointManager
+from framework.core.distributed import DistributedContext, broadcast_object, cleanup_distributed, setup_distributed
 from framework.core.run_layout import (
     RunLayout,
+    layout_from_run_dir,
     resolve_run_layout,
     snapshot_config,
+    snapshot_split_ids,
 )
 from framework.core.seed import set_global_seed
 from framework.core.trainer import Trainer, TrainerSettings
+from framework.logging.structured_logger import NullExperimentLogger
 from framework.logging.tensorboard_logger import TensorBoardLogger
 from framework.registry.defaults import RegistryBundle
 from framework.registry.factories import (
@@ -55,10 +59,11 @@ def parse_args() -> argparse.Namespace:
 def build_trainer(
     config: dict,
     registries: RegistryBundle,
+    distributed_context: DistributedContext | None = None,
 ) -> tuple[Trainer, RunLayout]:
     """Build trainer and run layout from config."""
     # Build component bundle
-    bundle = build_component_bundle(config, registries)
+    bundle = build_component_bundle(config, registries, distributed_context=distributed_context)
 
     # Experiment metadata
     exp_section = config.get("experiment", {})
@@ -69,14 +74,29 @@ def build_trainer(
 
     # Run layout
     root_dir = config.get("output", {}).get("root_dir", "runs")
-    layout = resolve_run_layout(
-        experiment_name=experiment_name,
-        model_name=model_name,
-        root_dir=root_dir,
-    )
+    if distributed_context is not None and distributed_context.enabled:
+        run_dir = None
+        if distributed_context.is_main_process:
+            run_dir = str(
+                resolve_run_layout(
+                    experiment_name=experiment_name,
+                    model_name=model_name,
+                    root_dir=root_dir,
+                ).run_dir
+            )
+        run_dir = broadcast_object(run_dir, distributed_context)
+        layout = layout_from_run_dir(run_dir)
+    else:
+        layout = resolve_run_layout(
+            experiment_name=experiment_name,
+            model_name=model_name,
+            root_dir=root_dir,
+        )
 
     # Snapshot config
-    snapshot_config(config, layout.run_dir)
+    if distributed_context is None or distributed_context.is_main_process:
+        snapshot_config(config, layout.run_dir)
+        snapshot_split_ids(bundle.data_adapter, layout.run_dir)
 
     # Trainer settings
     trainer_section = config.get("trainer", {})
@@ -88,8 +108,10 @@ def build_trainer(
         grad_clip_norm=float(v) if (v := trainer_section.get("grad_clip_norm")) is not None else None,
         seed=int(exp_section.get("seed", 42)),
         lr_scheduler=bool(trainer_section.get("lr_scheduler", False)),
+        lr_scheduler_type=trainer_section.get("lr_scheduler_type", "reduce_on_plateau"),
         lr_scheduler_factor=float(trainer_section.get("lr_scheduler_factor", 0.5)),
         lr_scheduler_patience=int(trainer_section.get("lr_scheduler_patience", 10)),
+        lr_scheduler_power=float(trainer_section.get("lr_scheduler_power", 0.9)),
     )
 
     # Checkpoint manager
@@ -101,11 +123,14 @@ def build_trainer(
     )
 
     # Logger
-    logger = TensorBoardLogger(str(layout.log_dir))
-    logger.start_run(
-        run_name=f"{experiment_name}_{model_name}",
-        config=config,
-    )
+    if distributed_context is None or distributed_context.is_main_process:
+        logger = TensorBoardLogger(str(layout.log_dir))
+        logger.start_run(
+            run_name=f"{experiment_name}_{model_name}",
+            config=config,
+        )
+    else:
+        logger = NullExperimentLogger()
 
     trainer = Trainer(
         model=bundle.model,
@@ -121,6 +146,7 @@ def build_trainer(
         checkpoint_manager=checkpoint_manager,
         logger=logger,
         run_dir=layout.run_dir,
+        distributed_context=distributed_context,
     )
 
     return trainer, layout
@@ -131,28 +157,36 @@ def main() -> int:
 
     # Load merged config
     config = load_merged_experiment_config(args.configs, args.model)
+    distributed_context = setup_distributed(config.get("trainer", {}).get("device", "auto"))
 
-    # Create registries
-    registries = create_default_registries()
+    trainer = None
+    layout = None
+    try:
+        # Create registries
+        registries = create_default_registries()
 
-    # Build trainer
-    trainer, layout = build_trainer(config, registries)
+        # Build trainer
+        trainer, layout = build_trainer(config, registries, distributed_context=distributed_context)
 
-    # Execute command
-    if args.command == "train":
-        trainer.train()
-    elif args.command == "validate":
-        trainer.validate(checkpoint_path=args.checkpoint)
-    elif args.command == "test":
-        trainer.test(checkpoint_path=args.checkpoint)
-    elif args.command == "fit":
-        trainer.fit()
-    else:
-        raise ValueError(f"Unknown command: {args.command}")
+        # Execute command
+        if args.command == "train":
+            trainer.train()
+        elif args.command == "validate":
+            trainer.validate(checkpoint_path=args.checkpoint)
+        elif args.command == "test":
+            trainer.test(checkpoint_path=args.checkpoint)
+        elif args.command == "fit":
+            trainer.fit()
+        else:
+            raise ValueError(f"Unknown command: {args.command}")
 
-    trainer.logger.end_run()
-    print(f"\nRun outputs saved to: {layout.run_dir}")
-    return 0
+        if distributed_context.is_main_process and layout is not None:
+            print(f"\nRun outputs saved to: {layout.run_dir}")
+        return 0
+    finally:
+        if trainer is not None:
+            trainer.logger.end_run()
+        cleanup_distributed(distributed_context)
 
 
 if __name__ == "__main__":

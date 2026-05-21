@@ -8,6 +8,7 @@ from torch import nn
 from framework.contracts.task import Task
 from framework.contracts.types import Batch, MetricResults
 from framework.core.device import move_batch_to_device
+from framework.core.loss_components import add_averaged_loss_components, update_loss_component_sums
 from framework.metrics.collection import MetricCollection
 
 
@@ -35,6 +36,8 @@ class Evaluator:
         self.metrics.reset()
         total_loss = 0.0
         num_batches = 0
+        component_totals: dict[str, float] = {}
+        component_counts: dict[str, int] = {}
 
         for batch in data_loader:
             batch = move_batch_to_device(batch, self.device)
@@ -45,6 +48,7 @@ class Evaluator:
                 outputs = self.model(batch)
                 loss = self.task.compute_loss(outputs, batch)
 
+            update_loss_component_sums(self.task, component_totals, component_counts)
             preds = self.task.postprocess_outputs(outputs)
             targets = self.task.extract_targets(batch)
             self.metrics.update(preds, targets)
@@ -55,4 +59,5 @@ class Evaluator:
         avg_loss = total_loss / max(num_batches, 1)
         metrics = self.metrics.compute()
         metrics["loss"] = avg_loss
+        add_averaged_loss_components(metrics, component_totals, component_counts)
         return avg_loss, metrics

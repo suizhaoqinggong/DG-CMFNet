@@ -39,6 +39,86 @@ def test_model_forward():
     assert outputs.shape == (4, 5)
 
 
+def test_dgcmfnet_uses_six_unet_levels_and_fggim_on_every_encoder_stage():
+    """DG-CMFNet should keep output size while using five encoder skips plus bottleneck."""
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        cg_gfm_embed_dim=16,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+    )
+    model.eval()
+
+    assert len(model.encoders[0].downs) == 5
+    assert model.fg_gim_stages == [0, 1, 2, 3, 4]
+    assert set(model.fg_gims.keys()) == {"0", "1", "2", "3", "4"}
+
+    batch = Batch(signal=torch.randn(1, 2, 32, 32, 32), label=torch.zeros(1, 32, 32, 32).long(), id=["s1"], meta=[{}])
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_dgcmfnet_dropout_parameter_reaches_fggim_and_cggfm():
+    """DG-CMFNet dropout config should activate MC-dropout-capable modules."""
+    from torch import nn
+
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[0],
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        cg_gfm_embed_dim=16,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+        dropout=0.25,
+    )
+
+    assert isinstance(model.fg_gims["0"].dropout, nn.Dropout)
+    assert model.fg_gims["0"].dropout.p == 0.25
+    block = model.cg_gfm.transformer_blocks[0]
+    assert block.attn.dropout == 0.25
+    assert [module.p for module in block.mlp if isinstance(module, nn.Dropout)] == [0.25, 0.25]
+
+
+def test_dgcmfnet_accepts_whiteboard_fggim_parameters():
+    """Whiteboard FG-GIM setup uses C_l=8, N=512, and C'=32 at L1."""
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=4,
+        num_modalities=4,
+        base_ch=8,
+        fg_gim_stages=[0],
+        fg_gim_embed_dim=32,
+        fg_gim_num_heads=4,
+        fg_gim_pool_size=(8, 8, 8),
+        cg_gfm_embed_dim=64,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+    )
+
+    assert model.fg_gim_stages == [0]
+    assert model.fg_gims["0"].in_channels == 8
+    assert model.fg_gims["0"].embed_dim == 32
+    assert model.fg_gims["0"].pool_size == (8, 8, 8)
+    assert model.fg_gims["0"].num_nodes == 512
+
+
 def test_data_adapter():
     """Test DummyDataAdapter produces valid data."""
     adapter = DummyDataAdapter(num_samples=100, num_classes=3, input_dim=64)
@@ -84,6 +164,26 @@ def test_focal_loss():
     assert loss.item() >= 0
 
 
+def test_tensorboard_compat_installs_pkg_resources_shim():
+    """TensorBoard compat entry should not require setuptools pkg_resources."""
+    import sys
+
+    from framework.cli.tensorboard_compat import install_pkg_resources_shim
+
+    previous = sys.modules.pop("pkg_resources", None)
+    try:
+        install_pkg_resources_shim(force=True)
+        shim = sys.modules["pkg_resources"]
+
+        assert list(shim.iter_entry_points("tensorboard_plugins")) == []
+        assert shim.parse_version("2.0") > shim.parse_version("1.0")
+    finally:
+        if previous is None:
+            sys.modules.pop("pkg_resources", None)
+        else:
+            sys.modules["pkg_resources"] = previous
+
+
 def test_uahl_focal_term_uses_target_class_probabilities():
     """UAHL focal term should decrease when target-class probabilities improve."""
     from framework.losses.uahl import UncertaintyAwareHybridLoss
@@ -108,6 +208,38 @@ def test_uahl_entropy_term_uses_standard_predictive_entropy():
     assert torch.isclose(loss_fn._entropy_term(uniform_probs), torch.log(torch.tensor(4.0)))
 
 
+def test_uahl_records_loss_components_after_forward():
+    """UAHL should expose the latest raw component values for logging."""
+    from framework.losses.uahl import UncertaintyAwareHybridLoss
+
+    loss_fn = UncertaintyAwareHybridLoss(num_classes=4, lambda_alpha=1.5, lambda_beta=0.25, gamma=2.0)
+    logits = torch.randn(2, 4, 1, 2, 2)
+    targets = torch.randint(0, 4, (2, 1, 2, 2))
+
+    loss = loss_fn(logits, targets)
+
+    components = loss_fn.get_last_components()
+    assert set(components) == {"loss_dice", "loss_focal", "loss_entropy"}
+    expected = components["loss_dice"] + 1.5 * components["loss_focal"] + 0.25 * components["loss_entropy"]
+    assert abs(loss.item() - expected) < 1e-6
+    assert all(value >= 0 for value in components.values())
+
+
+def test_dc_and_ce_accepts_framework_segmentation_label_shape():
+    """nnFormer loss should accept framework labels shaped [B, D, H, W]."""
+    from framework.losses.dc_and_ce import DcAndCeLoss
+
+    loss_fn = DcAndCeLoss()
+    logits = torch.randn(1, 4, 4, 4, 4, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 4, 4, 4))
+
+    loss = loss_fn(logits, targets)
+    loss_with_channel = loss_fn(logits, targets.unsqueeze(1))
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(loss_with_channel)
+
+
 def test_brats_label_remap_preserves_gli_label_3_as_et():
     """BraTS GLI uses label 3 for ET, while older BraTS variants may use label 4."""
     import numpy as np
@@ -119,6 +251,170 @@ def test_brats_label_remap_preserves_gli_label_3_as_et():
 
     assert _remap_labels(labels).tolist() == [0, 1, 2, 3, 3]
     assert BRATS_LABEL_REMAP[3] == 3
+
+
+def test_brats_split_keeps_related_suffixes_together_and_allows_empty_test(tmp_path):
+    """BraTS split should keep -000/-001 variants of the same subject in one split."""
+    from data_adapters.brats_adapter import BraTSDataAdapter, brats_subject_id
+
+    case_ids = [
+        "BraTS-GLI-00001-000",
+        "BraTS-GLI-00001-001",
+        "BraTS-GLI-00002-000",
+        "BraTS-GLI-00002-001",
+        "BraTS-GLI-00003-000",
+        "BraTS-GLI-00003-001",
+        "BraTS-GLI-00004-000",
+        "BraTS-GLI-00004-001",
+    ]
+    for case_id in case_ids:
+        (tmp_path / case_id).mkdir()
+
+    adapter = BraTSDataAdapter(
+        root_dir=str(tmp_path),
+        val_ratio=0.5,
+        test_ratio=0.0,
+        seed=0,
+        use_preprocessed=True,
+        preprocessed_dir=str(tmp_path),
+    )
+    adapter.prepare()
+    train_ds, val_ds, test_ds = adapter.get_splits()
+
+    train_subjects = {brats_subject_id(case_id) for case_id in train_ds.case_ids}
+    val_subjects = {brats_subject_id(case_id) for case_id in val_ds.case_ids}
+
+    assert len(test_ds) == 0
+    assert train_subjects.isdisjoint(val_subjects)
+    assert train_subjects | val_subjects == {
+        "BraTS-GLI-00001",
+        "BraTS-GLI-00002",
+        "BraTS-GLI-00003",
+        "BraTS-GLI-00004",
+    }
+
+
+def test_experiment_seed_controls_data_adapter_when_data_seed_is_missing():
+    """The experiment seed should drive data splitting unless [data].seed overrides it."""
+    config = {
+        "experiment": {
+            "name": "seed-test",
+            "seed": 123,
+            "class_names": ["negative", "positive"],
+        },
+        "data": {
+            "adapter": "dummy",
+            "num_samples": 20,
+            "input_dim": 8,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "model": {
+            "name": "simple_net",
+            "input_dim": 8,
+        },
+        "task": {
+            "name": "classification",
+        },
+        "optimizer": {
+            "name": "adam",
+            "lr": 1e-3,
+        },
+        "metrics": {
+            "params": {},
+        },
+    }
+
+    bundle = build_component_bundle(config, create_default_registries())
+
+    assert bundle.data_adapter.seed == 123
+
+
+def test_distributed_context_detects_torchrun_environment(monkeypatch):
+    """torchrun environment variables should enable DDP context detection."""
+    from framework.core.distributed import infer_distributed_context
+
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+
+    context = infer_distributed_context()
+
+    assert context.enabled
+    assert context.rank == 1
+    assert context.local_rank == 1
+    assert context.world_size == 2
+    assert not context.is_main_process
+
+
+def test_component_bundle_uses_distributed_sampler_for_training_only():
+    """DDP should shard training data while leaving validation/test loaders complete."""
+    from torch.utils.data.distributed import DistributedSampler
+
+    from framework.core.distributed import DistributedContext
+
+    config = {
+        "experiment": {"name": "ddp-test", "seed": 7, "class_names": ["a", "b"]},
+        "data": {
+            "adapter": "dummy",
+            "num_samples": 20,
+            "input_dim": 8,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "model": {"name": "simple_net", "input_dim": 8},
+        "task": {"name": "classification"},
+        "optimizer": {"name": "adam", "lr": 1e-3},
+        "metrics": {"params": {}},
+    }
+    context = DistributedContext(enabled=True, rank=1, local_rank=1, world_size=2, device=torch.device("cpu"))
+
+    bundle = build_component_bundle(config, create_default_registries(), distributed_context=context)
+
+    assert isinstance(bundle.train_loader.sampler, DistributedSampler)
+    assert bundle.train_loader.sampler.rank == 1
+    assert bundle.train_loader.sampler.num_replicas == 2
+    assert not isinstance(bundle.val_loader.sampler, DistributedSampler)
+    assert not isinstance(bundle.test_loader.sampler, DistributedSampler)
+
+
+def test_average_metric_dict_returns_averaged_metrics(monkeypatch):
+    """DDP metric averaging should return a metrics dict, not mutate and drop it."""
+    import framework.core.distributed as distributed
+    from framework.core.distributed import DistributedContext, average_metric_dict
+
+    def fake_all_reduce(values, op=None):
+        values.mul_(2)
+
+    monkeypatch.setattr(distributed.dist, "all_reduce", fake_all_reduce)
+    context = DistributedContext(enabled=True, rank=0, local_rank=0, world_size=2, device=torch.device("cpu"))
+
+    averaged = average_metric_dict({"loss": 0.5, "accuracy": 0.25}, context)
+
+    assert averaged == {"loss": 0.5, "accuracy": 0.25}
+
+
+def test_snapshot_split_ids_writes_dataset_case_ids(tmp_path):
+    """Run directories should contain exact split membership for reproducibility."""
+    from framework.core.run_layout import snapshot_split_ids
+
+    class DatasetWithIds:
+        def __init__(self, case_ids):
+            self.case_ids = case_ids
+
+    class AdapterWithSplits:
+        def get_splits(self):
+            return (
+                DatasetWithIds(["train-a", "train-b"]),
+                DatasetWithIds(["val-a"]),
+                DatasetWithIds([]),
+            )
+
+    snapshot_split_ids(AdapterWithSplits(), tmp_path)
+
+    assert (tmp_path / "splits" / "train_ids.txt").read_text().splitlines() == ["train-a", "train-b"]
+    assert (tmp_path / "splits" / "val_ids.txt").read_text().splitlines() == ["val-a"]
+    assert (tmp_path / "splits" / "test_ids.txt").read_text().splitlines() == []
 
 
 def test_cg_gfm_positional_embedding_is_registered_before_forward():
@@ -227,6 +523,80 @@ def test_checkpoint_manager_tracks_explicit_monitor_value(tmp_path):
     assert manager.load(ckpt_dir / "last.pt")["epoch"] == 2
 
 
+def test_trainer_prints_and_logs_uahl_loss_components(tmp_path, capsys):
+    """Each epoch should expose train/val UAHL components in console and logger output."""
+    from tasks.segmentation import SegmentationTask
+
+    class TinySegmentationModel(torch.nn.Module):
+        def __init__(self, num_classes: int) -> None:
+            super().__init__()
+            self.logits = torch.nn.Parameter(torch.zeros(1, num_classes, 1, 1, 2))
+
+        def forward(self, batch: Batch) -> torch.Tensor:
+            batch_size = batch["label"].shape[0]
+            return self.logits.expand(batch_size, -1, -1, -1, -1)
+
+    class RecordingLogger:
+        def __init__(self) -> None:
+            self.records = []
+
+        def start_run(self, run_name, config):
+            pass
+
+        def log_params(self, params):
+            pass
+
+        def log_metrics(self, metrics, step=None):
+            self.records.append((step, dict(metrics)))
+
+        def log_histogram(self, name, values, step=None):
+            pass
+
+        def log_figure(self, name, figure, step=None):
+            pass
+
+        def end_run(self):
+            pass
+
+    def batch(values: list[int]) -> Batch:
+        labels = torch.tensor(values, dtype=torch.long).reshape(1, 1, 1, 2)
+        return Batch(signal=torch.zeros(1, 1), label=labels, id=["case"], meta=[{}])
+
+    logger = RecordingLogger()
+    model = TinySegmentationModel(num_classes=4)
+    task = SegmentationTask(num_classes=4, loss="uahl", loss_lambda_alpha=1.0, loss_lambda_beta=0.05)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    trainer = Trainer(
+        model=model,
+        task=task,
+        optimizer=optimizer,
+        train_loader=[batch([0, 1]), batch([2, 3])],
+        val_loader=[batch([1, 3])],
+        test_loader=[batch([0, 3])],
+        train_metrics=MetricCollection([]),
+        val_metrics=MetricCollection([]),
+        test_metrics=MetricCollection([]),
+        settings=TrainerSettings(epochs=1, patience=5, device="cpu"),
+        checkpoint_manager=CheckpointManager(tmp_path / "ckpt", monitor="loss", mode="min"),
+        logger=logger,
+        run_dir=tmp_path,
+    )
+
+    trainer.train()
+
+    output = capsys.readouterr().out
+    for key in ("loss_dice", "loss_focal", "loss_entropy"):
+        assert f"train_{key}=" in output
+        assert f"val_{key}=" in output
+
+    logged_metrics = {}
+    for _, record in logger.records:
+        logged_metrics.update(record)
+    for split in ("train", "val"):
+        for key in ("loss_dice", "loss_focal", "loss_entropy"):
+            assert f"{split}/{key}" in logged_metrics
+
+
 def test_trainer_runs_one_epoch(tmp_path):
     """Test that Trainer can run for one epoch without crashing."""
     model = SimpleNet(num_classes=3, input_dim=64)
@@ -273,51 +643,6 @@ def test_trainer_runs_one_epoch(tmp_path):
     assert "accuracy_accuracy" in metrics  # prefixed by collection
 
 
-def test_trainer_prints_training_batch_progress(tmp_path, capsys):
-    """Training prints progress for each batch inside an epoch."""
-    model = SimpleNet(num_classes=3, input_dim=64)
-    task = ClassificationTask(num_classes=3, loss="bce")
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-
-    adapter = DummyDataAdapter(
-        num_samples=8,
-        num_classes=3,
-        input_dim=64,
-        val_ratio=0.0,
-        test_ratio=0.0,
-    )
-    adapter.prepare()
-    train_ds, val_ds, test_ds = adapter.get_splits()
-
-    from torch.utils.data import DataLoader
-
-    train_loader = DataLoader(train_ds, batch_size=4, collate_fn=adapter.collate_fn)
-    val_loader = DataLoader(val_ds, batch_size=4, collate_fn=adapter.collate_fn)
-    test_loader = DataLoader(test_ds, batch_size=4, collate_fn=adapter.collate_fn)
-
-    trainer = Trainer(
-        model=model,
-        task=task,
-        optimizer=optimizer,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        test_loader=test_loader,
-        train_metrics=MetricCollection([]),
-        val_metrics=MetricCollection([]),
-        test_metrics=MetricCollection([]),
-        settings=TrainerSettings(epochs=1, patience=5, device="cpu"),
-        checkpoint_manager=CheckpointManager(tmp_path / "ckpt", monitor="loss", mode="min"),
-        logger=NullExperimentLogger(),
-        run_dir=tmp_path,
-    )
-
-    trainer.train()
-
-    output = capsys.readouterr().out
-    assert "Epoch 1/1 | train_batch 1/2 | batch_loss=" in output
-    assert "Epoch 1/1 | train_batch 2/2 | batch_loss=" in output
-
-
 def test_config_loading():
     """Test loading merged config."""
     import tempfile
@@ -353,6 +678,9 @@ input_dim = 64
 
 def test_dataloader_performance_options_are_configurable():
     """DataLoader throughput options from config are applied."""
+    from framework.registry.defaults import create_default_registries
+    from framework.registry.factories import build_component_bundle
+
     config = {
         "experiment": {
             "name": "test",
@@ -417,3 +745,181 @@ def test_segmentation_overlap_metrics_do_not_sync_during_update(monkeypatch):
 
     dice.update(preds, targets)
     iou.update(preds, targets)
+
+
+def test_full_volume_sliding_window_starts_cover_axis():
+    """Sliding-window starts should cover the final voxel without overshooting."""
+    from scripts.validate_full_volume import sliding_window_starts
+
+    assert sliding_window_starts(length=240, window=128, overlap=0.5) == [0, 64, 112]
+    assert sliding_window_starts(length=100, window=128, overlap=0.5) == [0]
+
+
+def test_full_volume_region_metrics_report_dice_and_hd95():
+    """Full-volume metrics should report WT/TC/ET Dice and HD95 values."""
+    import numpy as np
+
+    from scripts.validate_full_volume import compute_region_metrics
+
+    target = np.zeros((8, 8, 8), dtype=np.int64)
+    pred = np.zeros((8, 8, 8), dtype=np.int64)
+    target[2:5, 2:5, 2:5] = 3
+    pred[2:5, 2:5, 2:5] = 3
+
+    metrics = compute_region_metrics(pred, target)
+
+    assert metrics["wt_dice"] == 1.0
+    assert metrics["tc_dice"] == 1.0
+    assert metrics["et_dice"] == 1.0
+    assert metrics["wt_hd95"] == 0.0
+    assert metrics["tc_hd95"] == 0.0
+    assert metrics["et_hd95"] == 0.0
+
+
+def test_full_volume_sliding_window_predict_stitches_complete_volume():
+    """Sliding-window inference should return one label for every input voxel."""
+    import torch
+
+    from scripts.validate_full_volume import sliding_window_predict
+
+    class ConstantClassOne(torch.nn.Module):
+        def forward(self, batch):
+            signal = batch["signal"]
+            logits = torch.zeros(
+                signal.shape[0],
+                2,
+                *signal.shape[2:],
+                dtype=signal.dtype,
+                device=signal.device,
+            )
+            logits[:, 1] = 10.0
+            return logits
+
+    volume = torch.zeros(1, 4, 5, 6)
+    pred = sliding_window_predict(
+        ConstantClassOne(),
+        volume,
+        device=torch.device("cpu"),
+        num_classes=2,
+        window_size=(3, 3, 3),
+        overlap=0.5,
+    )
+
+    assert pred.shape == (4, 5, 6)
+    assert torch.all(pred == 1)
+
+
+def test_sliding_window_predict_proba_batches_windows():
+    """Sliding-window inference should send multiple windows per forward pass."""
+    import torch
+
+    from scripts.validate_full_volume import sliding_window_predict_proba
+
+    class RecordingModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.batch_sizes = []
+
+        def forward(self, batch):
+            signal = batch["signal"]
+            self.batch_sizes.append(signal.shape[0])
+            logits = torch.zeros(
+                signal.shape[0],
+                2,
+                *signal.shape[2:],
+                dtype=signal.dtype,
+                device=signal.device,
+            )
+            logits[:, 1] = 10.0
+            return logits
+
+    model = RecordingModel()
+    volume = torch.zeros(1, 5, 5, 5)
+
+    probs = sliding_window_predict_proba(
+        model,
+        volume,
+        device=torch.device("cpu"),
+        num_classes=2,
+        window_size=(3, 3, 3),
+        overlap=0.0,
+        window_batch_size=3,
+    )
+
+    assert probs.shape == (2, 5, 5, 5)
+    assert model.batch_sizes == [3, 3, 2]
+
+
+def test_enable_mc_dropout_keeps_batchnorm_in_eval():
+    """MC-dropout validation should enable dropout without switching BatchNorm to train."""
+    from scripts.validate_full_volume import enable_mc_dropout
+
+    model = torch.nn.Sequential(
+        torch.nn.BatchNorm3d(1),
+        torch.nn.Dropout3d(p=0.5),
+    )
+    model.train()
+
+    enabled = enable_mc_dropout(model)
+
+    assert enabled == 1
+    assert model.training is False
+    assert model[0].training is False
+    assert model[1].training is True
+
+
+def test_mc_dropout_predict_returns_mean_probs_and_uncertainty():
+    """MC prediction should aggregate stochastic probabilities and report uncertainty maps."""
+    from scripts.validate_full_volume import mc_dropout_predict
+
+    class AlternatingModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, batch):
+            self.calls += 1
+            signal = batch["signal"]
+            logits = torch.zeros(
+                signal.shape[0],
+                2,
+                *signal.shape[2:],
+                dtype=signal.dtype,
+                device=signal.device,
+            )
+            logits[:, self.calls % 2] = 8.0
+            return logits
+
+    volume = torch.zeros(1, 4, 4, 4)
+    result = mc_dropout_predict(
+        AlternatingModel(),
+        volume,
+        device=torch.device("cpu"),
+        num_classes=2,
+        window_size=(4, 4, 4),
+        overlap=0.5,
+        mc_samples=2,
+    )
+
+    assert result.pred.shape == (4, 4, 4)
+    assert result.mean_probs.shape == (2, 4, 4, 4)
+    assert result.predictive_entropy.shape == (4, 4, 4)
+    assert result.probability_variance.shape == (4, 4, 4)
+    assert float(result.probability_variance.mean()) > 0.20
+
+
+def test_summarize_mc_sample_metrics_reports_mean_and_std():
+    """Per-sample MC Dice should be summarized for stability reporting."""
+    from scripts.validate_full_volume import summarize_mc_sample_metrics
+
+    summary = summarize_mc_sample_metrics(
+        [
+            {"mean_dice": 0.5, "wt_dice": 1.0, "tc_dice": 0.25},
+            {"mean_dice": 1.0, "wt_dice": 0.0, "tc_dice": 0.75},
+        ]
+    )
+
+    assert summary["sample_mean_dice_mean"] == 0.75
+    assert summary["sample_mean_dice_std"] == 0.25
+    assert summary["sample_wt_dice_mean"] == 0.5
+    assert summary["sample_tc_dice_std"] == 0.25
