@@ -1,0 +1,86 @@
+flowchart LR
+  classDef input fill:#eef6ff,stroke:#2b6cb0,stroke-width:1px,color:#111;
+  classDef encoder fill:#f7f7f7,stroke:#666,stroke-width:1px,color:#111;
+  classDef fg fill:#fff5e6,stroke:#c77700,stroke-width:1px,color:#111;
+  classDef cg fill:#f0fff4,stroke:#2f855a,stroke-width:1px,color:#111;
+  classDef decoder fill:#f5f0ff,stroke:#6b46c1,stroke-width:1px,color:#111;
+  classDef fdfm fill:#fff0f6,stroke:#b83280,stroke-width:1px,color:#111;
+  classDef output fill:#edfdfd,stroke:#008080,stroke-width:1px,color:#111;
+
+  X["Input multi-modal MRI<br/>B x 4 x 128 x 128 x 128<br/>T1 / T1ce / T2 / FLAIR"]:::input
+  Split["Split into 4 modality streams"]:::input
+  X --> Split
+
+  subgraph ENC["Four independent modality encoders"]
+    direction TB
+    E0["Enc stage 0<br/>C_l=8, 128^3"]:::encoder
+    E1["Enc stage 1<br/>C_l=16, 64^3"]:::encoder
+    E2["Enc stage 2<br/>C_l=32, 32^3"]:::encoder
+    E3["Enc stage 3<br/>C_l=64, 16^3"]:::encoder
+    E4["Enc stage 4<br/>C_l=128, 8^3"]:::encoder
+    B5["Bottleneck<br/>C_l=256, 4^3"]:::encoder
+    E0 --> E1 --> E2 --> E3 --> E4 --> B5
+  end
+  Split --> E0
+
+  subgraph FGGIM["FG-GIM cross-modal graph interaction"]
+    direction TB
+    G0["Stage 0: pool 8^3, N=512, C'=32"]:::fg
+    G1["Stage 1: pool 8^3, N=512, C'=64"]:::fg
+    G2["Stage 2: pool 4^3, N=64, C'=128"]:::fg
+    G3["Stage 3: pool 4^3, N=64, C'=128"]:::fg
+    G4["Stage 4: pool 2^3, N=8, C'=256"]:::fg
+    G5["Stage 5: pool 2^3, N=8, C'=256"]:::fg
+  end
+
+  E0 --> G0
+  E1 --> G1
+  E2 --> G2
+  E3 --> G3
+  E4 --> G4
+  B5 --> G5
+
+  S0["Mean fused skip S0<br/>8 channels, 128^3"]:::cg
+  S1["Mean fused skip S1<br/>16 channels, 64^3"]:::cg
+  S2["Mean fused skip S2<br/>32 channels, 32^3"]:::cg
+  S3["Mean fused skip S3<br/>64 channels, 16^3"]:::cg
+  S4["Mean fused skip S4<br/>128 channels, 8^3"]:::cg
+
+  G0 --> S0
+  G1 --> S1
+  G2 --> S2
+  G3 --> S3
+  G4 --> S4
+
+  CG["CG-GFM at bottleneck<br/>patch size 1^3, 2 transformer layers<br/>embed dim 256, 8 heads"]:::cg
+  BFuse["Concat 4 modality bottlenecks<br/>1024 channels -> 1x1x1 conv -> 256 channels"]:::cg
+  G5 --> CG --> BFuse
+
+  subgraph DEC["Shared decoder: 5 up blocks"]
+    direction TB
+    U0["Up0<br/>256 -> 128, 8^3<br/>concat S4"]:::decoder
+    U1["Up1<br/>128 -> 64, 16^3<br/>concat S3"]:::decoder
+    U2["Up2<br/>64 -> 32, 32^3<br/>concat S2"]:::decoder
+    U3["Up3<br/>32 -> 16, 64^3<br/>concat S1"]:::decoder
+    U4["Up4<br/>16 -> 8, 128^3<br/>concat S0"]:::decoder
+    Head["1x1x1 output conv<br/>8 -> 4 classes"]:::output
+    U0 --> U1 --> U2 --> U3 --> U4 --> Head
+  end
+
+  BFuse --> U0
+  S4 --> U0
+  S3 --> U1
+  S2 --> U2
+  S1 --> U3
+  S0 --> U4
+
+  F20["FDFM / Frequency guidance<br/>current position: pre_concat_skip<br/>semantic U0 input -> refine S2"]:::fdfm
+  F31["FDFM / Frequency guidance<br/>semantic U1 input -> refine S1"]:::fdfm
+  F42["FDFM / Frequency guidance<br/>semantic U2 input -> refine S0"]:::fdfm
+
+  BFuse -. semantic stage 0 .-> F20 -. boundary stage 2 .-> U2
+  U0 -. semantic stage 1 .-> F31 -. boundary stage 3 .-> U3
+  U1 -. semantic stage 2 .-> F42 -. boundary stage 4 .-> U4
+
+  Y["Segmentation logits<br/>B x 4 x 128 x 128 x 128"]:::output
+  Head --> Y

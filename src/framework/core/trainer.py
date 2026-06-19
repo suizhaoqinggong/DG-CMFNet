@@ -37,7 +37,7 @@ class TrainerSettings:
     device: str = "auto"
     amp: bool = False
     grad_clip_norm: float | None = None
-    seed: int = 42
+    seed: int | None = None
     lr_scheduler: bool = False
     lr_scheduler_type: str = "reduce_on_plateau"
     lr_scheduler_factor: float = 0.5
@@ -140,16 +140,16 @@ class Trainer:
         """Run one training epoch."""
         self.model.train()
         self.train_metrics.reset()
-        total_loss = 0.0
+        total_loss = torch.tensor(0.0, device=self.device)
         num_batches = 0
         total_batches = len(self.train_loader)
-        component_totals: dict[str, float] = {}
+        component_totals: dict[str, torch.Tensor] = {}
         component_counts: dict[str, int] = {}
         log_every = max(1, total_batches // 10)
 
         for batch in self.train_loader:
             batch = move_batch_to_device(batch, self.device)
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
 
             device_type = str(self.device).split(":")[0]
             with autocast(device_type=device_type, enabled=self.settings.amp):
@@ -180,16 +180,16 @@ class Trainer:
             targets = self.task.extract_targets(batch)
             self.train_metrics.update(preds, targets)
 
-            total_loss += loss.item()
+            total_loss += loss.detach()
             num_batches += 1
 
             if num_batches % log_every == 0:
                 self._print(
                     f"  Epoch {epoch:3d} [{num_batches:4d}/{total_batches:4d}] "
-                    f"loss={loss.item():.4f}"
+                    f"loss={loss.detach().item():.4f}"
                 )
 
-        avg_loss = total_loss / max(num_batches, 1)
+        avg_loss = (total_loss / max(num_batches, 1)).item()
         metrics = self.train_metrics.compute()
         metrics["loss"] = avg_loss
         add_averaged_loss_components(metrics, component_totals, component_counts)
@@ -199,7 +199,8 @@ class Trainer:
 
     def train(self) -> MetricResults:
         """Run full training with validation and early stopping."""
-        set_global_seed(self.settings.seed)
+        if self.settings.seed is not None:
+            set_global_seed(self.settings.seed)
 
         evaluator = Evaluator(
             self.model,

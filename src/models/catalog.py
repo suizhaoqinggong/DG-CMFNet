@@ -5,16 +5,30 @@ from typing import cast
 from framework.contracts.model import ModelAdapter
 from framework.registry.registry import Registry
 
+from .attention_unet import AttentionUNet
 from .dgcmfnet import DGCMFNet
 from .nnformer_adapter import NnFormerAdapter
+from .nnunet_adapter import NnUNetAdapter
+from .segformer3d_adapter import SegFormer3DAdapter
 from .simple_net import SimpleNet
+from .shared_encoder_concat_unet import BaselineV2, DGCMFNetV2, SharedEncoderConcatUNet
+from .swinunetr_adapter import SwinUNETRAdapter
+from .vtunet_adapter import VTUNetAdapter
 
 ModelFactory = type[ModelAdapter]
 
 MODEL_REGISTRY_TABLE: dict[str, ModelFactory] = {
     "simple_net": cast(ModelFactory, SimpleNet),
     "dgcmfnet": cast(ModelFactory, DGCMFNet),
+    "attention_unet": cast(ModelFactory, AttentionUNet),
     "nnformer": cast(ModelFactory, NnFormerAdapter),
+    "nnunet": cast(ModelFactory, NnUNetAdapter),
+    "segformer3d": cast(ModelFactory, SegFormer3DAdapter),
+    "vtunet": cast(ModelFactory, VTUNetAdapter),
+    "swinunetr": cast(ModelFactory, SwinUNETRAdapter),
+    "baseline_V2": cast(ModelFactory, BaselineV2),
+    "dgcmfnet_V2": cast(ModelFactory, DGCMFNetV2),
+    "shared_encoder_concat_unet": cast(ModelFactory, SharedEncoderConcatUNet),
 }
 
 

@@ -23,6 +23,7 @@ from framework.registry.factories import (
     build_component_bundle,
     create_default_registries,
     load_merged_experiment_config,
+    optional_int,
     require_list,
     require_string,
 )
@@ -62,11 +63,15 @@ def build_trainer(
     distributed_context: DistributedContext | None = None,
 ) -> tuple[Trainer, RunLayout]:
     """Build trainer and run layout from config."""
+    exp_section = config.get("experiment", {})
+    seed = optional_int(exp_section.get("seed"))
+    if seed is not None:
+        set_global_seed(seed)
+
     # Build component bundle
     bundle = build_component_bundle(config, registries, distributed_context=distributed_context)
 
     # Experiment metadata
-    exp_section = config.get("experiment", {})
     experiment_name = require_string(exp_section, "name", "[experiment]")
     model_section = config.get("model", {})
     model_name = require_string(model_section, "name", "[model]")
@@ -106,7 +111,7 @@ def build_trainer(
         device=trainer_section.get("device", "auto"),
         amp=bool(trainer_section.get("amp", False)),
         grad_clip_norm=float(v) if (v := trainer_section.get("grad_clip_norm")) is not None else None,
-        seed=int(exp_section.get("seed", 42)),
+        seed=seed,
         lr_scheduler=bool(trainer_section.get("lr_scheduler", False)),
         lr_scheduler_type=trainer_section.get("lr_scheduler_type", "reduce_on_plateau"),
         lr_scheduler_factor=float(trainer_section.get("lr_scheduler_factor", 0.5)),

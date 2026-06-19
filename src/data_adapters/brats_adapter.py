@@ -1,8 +1,9 @@
 """BraTS data adapter for multi-modal brain tumor segmentation.
 
-Supports two data sources:
+Supports three data sources:
 1. Raw .nii.gz directories (online preprocessing)
 2. Preprocessed .npz files from scripts/preprocess_brats.py (fast loading)
+3. Uncompressed .npy directories (fast loading, no decompression overhead)
 """
 
 from __future__ import annotations
@@ -64,6 +65,68 @@ def split_case_ids_by_subject(
         expand(shuffled_subjects[n_train : n_train + n_val]),
         expand(shuffled_subjects[n_train + n_val :]),
     )
+
+
+def _read_case_ids_file(path: str | None) -> list[str] | None:
+    if path is None:
+        return None
+    ids_path = Path(path).expanduser()
+    case_ids: list[str] = []
+    for line in ids_path.read_text().splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            case_ids.append(stripped)
+    return case_ids
+
+
+def _find_duplicates(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for item in items:
+        if item in seen:
+            duplicates.add(item)
+        seen.add(item)
+    return sorted(duplicates)
+
+
+def split_case_ids_with_fixed_lists(
+    case_ids: list[str],
+    *,
+    train_ids_file: str | None = None,
+    val_ids_file: str | None = None,
+    test_ids_file: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Split case ids using explicit split files; unspecified train uses the remainder."""
+    split_files = {
+        "train": train_ids_file,
+        "val": val_ids_file,
+        "test": test_ids_file,
+    }
+    available = set(case_ids)
+    explicit: dict[str, list[str]] = {}
+
+    for split_name, path in split_files.items():
+        ids = _read_case_ids_file(path)
+        if ids is None:
+            continue
+        duplicates = _find_duplicates(ids)
+        if duplicates:
+            raise ValueError(f"{split_name}_ids_file contains duplicate ids: {duplicates}")
+        missing = sorted(set(ids) - available)
+        if missing:
+            raise ValueError(f"{split_name}_ids_file contains ids not found in root_dir: {missing}")
+        explicit[split_name] = ids
+
+    split_names = sorted(explicit)
+    for i, left in enumerate(split_names):
+        for right in split_names[i + 1 :]:
+            overlap = sorted(set(explicit[left]) & set(explicit[right]))
+            if overlap:
+                raise ValueError(f"{left} and {right} split files overlap: {overlap}")
+
+    reserved = set(explicit.get("val", [])) | set(explicit.get("test", []))
+    train_cases = explicit.get("train", [case_id for case_id in case_ids if case_id not in reserved])
+    return train_cases, explicit.get("val", []), explicit.get("test", [])
 
 
 def load_nifti(path: str | Path) -> np.ndarray:
@@ -183,6 +246,33 @@ class BraTSDatasetRaw(Dataset):
         )
 
 
+def _load_npz_sample(case_id: str, root_dir: str) -> tuple[np.ndarray, np.ndarray]:
+    """Load a single npz sample. Top-level for multiprocessing pickling."""
+    path = Path(root_dir) / f"{case_id}.npz"
+    data = np.load(path)
+    volume = np.stack(
+        [data["t1"], data["t1ce"], data["t2"], data["flair"]], axis=0
+    ).astype(np.float32)
+    seg = data["seg"].astype(np.int64)
+    return volume, seg
+
+
+def _load_npy_sample(case_id: str, root_dir: str) -> tuple[np.ndarray, np.ndarray]:
+    """Load a single uncompressed npy sample from a directory. Top-level for multiprocessing pickling."""
+    case_dir = Path(root_dir) / case_id
+    volume = np.stack(
+        [
+            np.load(case_dir / "t1.npy"),
+            np.load(case_dir / "t1ce.npy"),
+            np.load(case_dir / "t2.npy"),
+            np.load(case_dir / "flair.npy"),
+        ],
+        axis=0,
+    ).astype(np.float32)
+    seg = np.load(case_dir / "seg.npy").astype(np.int64)
+    return volume, seg
+
+
 class BraTSDatasetPreprocessed(Dataset):
     """Dataset loading preprocessed .npz files with optional augmentation."""
 
@@ -192,24 +282,93 @@ class BraTSDatasetPreprocessed(Dataset):
         case_ids: list[str],
         num_classes: int = 4,
         augment: Compose | None = None,
+        cache_in_memory: bool = False,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.case_ids = case_ids
         self.num_classes = num_classes
         self.augment = augment
 
+        self._cache: list[tuple[np.ndarray, np.ndarray]] | None = None
+        if cache_in_memory:
+            from multiprocessing import Pool
+            from functools import partial
+
+            print(f"Caching {len(case_ids)} samples in RAM (parallel)...")
+            loader = partial(_load_npz_sample, root_dir=str(self.root_dir))
+            with Pool(processes=os.cpu_count() // 2) as pool:
+                results = pool.map(loader, case_ids)
+            self._cache = results
+            print(f"Cache complete. {len(case_ids)} samples loaded.")
+
     def __len__(self) -> int:
         return len(self.case_ids)
 
     def __getitem__(self, idx: int) -> Sample:
         case_id = self.case_ids[idx]
-        path = self.root_dir / f"{case_id}.npz"
-        data = np.load(path)
 
-        volume = np.stack(
-            [data["t1"], data["t1ce"], data["t2"], data["flair"]], axis=0
-        ).astype(np.float32)
-        seg = data["seg"].astype(np.int64)
+        if self._cache is not None:
+            volume, seg = self._cache[idx]
+        else:
+            path = self.root_dir / f"{case_id}.npz"
+            data = np.load(path)
+            volume = np.stack(
+                [data["t1"], data["t1ce"], data["t2"], data["flair"]], axis=0
+            ).astype(np.float32)
+            seg = data["seg"].astype(np.int64)
+
+        if self.augment is not None:
+            volume, seg = self.augment(volume, seg)
+
+        volume_tensor = torch.from_numpy(volume.copy()).permute(0, 3, 1, 2).contiguous()
+        seg_tensor = torch.from_numpy(seg.copy()).permute(2, 0, 1).contiguous().long()
+
+        return Sample(
+            signal=volume_tensor,
+            label=seg_tensor,
+            id=case_id,
+            meta={"shape": volume.shape, "preprocessed": True},
+        )
+
+
+class BraTSDatasetUncompressed(Dataset):
+    """Dataset loading uncompressed .npy files from directories with optional augmentation."""
+
+    def __init__(
+        self,
+        root_dir: str,
+        case_ids: list[str],
+        num_classes: int = 4,
+        augment: Compose | None = None,
+        cache_in_memory: bool = False,
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.case_ids = case_ids
+        self.num_classes = num_classes
+        self.augment = augment
+
+        self._cache: list[tuple[np.ndarray, np.ndarray]] | None = None
+        if cache_in_memory:
+            from multiprocessing import Pool
+            from functools import partial
+
+            print(f"Caching {len(case_ids)} uncompressed samples in RAM (parallel)...")
+            loader = partial(_load_npy_sample, root_dir=str(self.root_dir))
+            with Pool(processes=os.cpu_count() // 2) as pool:
+                results = pool.map(loader, case_ids)
+            self._cache = results
+            print(f"Cache complete. {len(case_ids)} samples loaded.")
+
+    def __len__(self) -> int:
+        return len(self.case_ids)
+
+    def __getitem__(self, idx: int) -> Sample:
+        case_id = self.case_ids[idx]
+
+        if self._cache is not None:
+            volume, seg = self._cache[idx]
+        else:
+            volume, seg = _load_npy_sample(case_id, str(self.root_dir))
 
         if self.augment is not None:
             volume, seg = self.augment(volume, seg)
@@ -244,7 +403,7 @@ def _pad_to_max(signals, labels):
 
 
 class BraTSDataAdapter(DataAdapter):
-    """Data adapter for BraTS with raw and preprocessed data sources."""
+    """Data adapter for BraTS with raw, preprocessed, and uncompressed data sources."""
 
     def __init__(
         self,
@@ -259,6 +418,11 @@ class BraTSDataAdapter(DataAdapter):
         preprocessed_dir: str | None = None,
         augment_train: bool = False,
         crop_size: tuple[int, int, int] = (128, 128, 128),
+        cache_in_memory: bool = False,
+        data_format: str = "npz",  # "npz" | "npy" | "raw"
+        train_ids_file: str | None = None,
+        val_ids_file: str | None = None,
+        test_ids_file: str | None = None,
     ) -> None:
         self.root_dir = root_dir
         self.val_ratio = val_ratio
@@ -271,6 +435,11 @@ class BraTSDataAdapter(DataAdapter):
         self.preprocessed_dir = preprocessed_dir
         self.augment_train = augment_train
         self.crop_size = crop_size
+        self.cache_in_memory = cache_in_memory
+        self.data_format = data_format
+        self.train_ids_file = train_ids_file
+        self.val_ids_file = val_ids_file
+        self.test_ids_file = test_ids_file
         self._datasets: tuple[Dataset, Dataset, Dataset] | None = None
 
     def prepare(self) -> None:
@@ -282,39 +451,22 @@ class BraTSDataAdapter(DataAdapter):
         if not case_ids:
             raise ValueError(f"No case directories found in {root}")
 
-        train_cases, val_cases, test_cases = split_case_ids_by_subject(
-            case_ids=case_ids,
-            val_ratio=self.val_ratio,
-            test_ratio=self.test_ratio,
-            seed=self.seed,
-        )
-
-        if self.use_preprocessed:
-            pp_dir = self.preprocessed_dir or self.root_dir
-            train_aug = default_training_augmentation(self.crop_size) if self.augment_train else None
-            val_aug = default_validation_crop(self.crop_size)
-
-            self._datasets = (
-                BraTSDatasetPreprocessed(
-                    root_dir=pp_dir,
-                    case_ids=train_cases,
-                    num_classes=self.num_classes,
-                    augment=train_aug,
-                ),
-                BraTSDatasetPreprocessed(
-                    root_dir=pp_dir,
-                    case_ids=val_cases,
-                    num_classes=self.num_classes,
-                    augment=val_aug,
-                ),
-                BraTSDatasetPreprocessed(
-                    root_dir=pp_dir,
-                    case_ids=test_cases,
-                    num_classes=self.num_classes,
-                    augment=val_aug,
-                ),
+        if self.train_ids_file or self.val_ids_file or self.test_ids_file:
+            train_cases, val_cases, test_cases = split_case_ids_with_fixed_lists(
+                case_ids=case_ids,
+                train_ids_file=self.train_ids_file,
+                val_ids_file=self.val_ids_file,
+                test_ids_file=self.test_ids_file,
             )
         else:
+            train_cases, val_cases, test_cases = split_case_ids_by_subject(
+                case_ids=case_ids,
+                val_ratio=self.val_ratio,
+                test_ratio=self.test_ratio,
+                seed=self.seed,
+            )
+
+        if self.data_format == "raw" or (not self.use_preprocessed and self.data_format not in ("npz", "npy")):
             common_kwargs = {
                 "root_dir": str(root),
                 "num_classes": self.num_classes,
@@ -325,6 +477,36 @@ class BraTSDataAdapter(DataAdapter):
                 BraTSDatasetRaw(case_ids=train_cases, **common_kwargs),
                 BraTSDatasetRaw(case_ids=val_cases, **common_kwargs),
                 BraTSDatasetRaw(case_ids=test_cases, **common_kwargs),
+            )
+        else:
+            pp_dir = self.preprocessed_dir or self.root_dir
+            train_aug = default_training_augmentation(self.crop_size) if self.augment_train else None
+            val_aug = default_validation_crop(self.crop_size)
+
+            dataset_cls = BraTSDatasetUncompressed if self.data_format == "npy" else BraTSDatasetPreprocessed
+
+            self._datasets = (
+                dataset_cls(
+                    root_dir=pp_dir,
+                    case_ids=train_cases,
+                    num_classes=self.num_classes,
+                    augment=train_aug,
+                    cache_in_memory=self.cache_in_memory,
+                ),
+                dataset_cls(
+                    root_dir=pp_dir,
+                    case_ids=val_cases,
+                    num_classes=self.num_classes,
+                    augment=val_aug,
+                    cache_in_memory=self.cache_in_memory,
+                ),
+                dataset_cls(
+                    root_dir=pp_dir,
+                    case_ids=test_cases,
+                    num_classes=self.num_classes,
+                    augment=val_aug,
+                    cache_in_memory=self.cache_in_memory,
+                ),
             )
 
     def get_splits(self) -> tuple[Dataset, Dataset, Dataset]:
