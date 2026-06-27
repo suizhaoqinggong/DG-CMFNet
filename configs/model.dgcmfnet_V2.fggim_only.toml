@@ -18,6 +18,9 @@ fg_gim_pool_sizes = [
 ]
 fg_gim_window_size = [3, 3, 3]
 fg_gim_auxiliary_skip = true
+fg_gim_modality_aware = true
+fg_gim_relation_bias = true
+fg_gim_edge_mode = "all"
 
 use_cg_gfm = false
 skip_fusion = "concat"

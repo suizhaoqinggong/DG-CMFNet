@@ -246,6 +246,38 @@ def test_dgcmfnet_v2_can_use_compressed_fggim_auxiliary_skip_channels():
     assert outputs.shape == (1, 3, 33, 33, 33)
 
 
+def test_fggim_can_use_modality_embeddings_relation_bias_and_cross_modal_edges():
+    """FG-GIM can expose modality identity and edge type to graph attention."""
+    from models.dgcmfnet import FineGrainedGraphInteractionModule
+
+    gim = FineGrainedGraphInteractionModule(
+        in_channels=4,
+        embed_dim=8,
+        num_heads=2,
+        pool_size=(2, 2, 1),
+        window_size=(3, 3, 1),
+        num_modalities=3,
+        modality_aware=True,
+        relation_bias=True,
+        edge_mode="cross_modal",
+    )
+    gim.eval()
+
+    assert gim.modality_embedding is not None
+    assert tuple(gim.modality_embedding.shape) == (3, 8)
+    assert gim.relation_bias is not None
+    assert tuple(gim.relation_bias.shape) == (3, 3, 2)
+    mask = gim._build_graph_mask(3, torch.device("cpu"))
+    assert mask.shape == (12, 12)
+    assert not mask[:4, :4].any()
+    assert mask[:4, 4:8].any()
+
+    features = [torch.randn(1, 4, 5, 5, 3) for _ in range(3)]
+    with torch.no_grad():
+        outputs = gim(features)
+    assert [output.shape for output in outputs] == [feature.shape for feature in features]
+
+
 def test_dgcmfnet_v2_config_builds_registered_model():
     """The dgcmfnet_V2 TOML config should instantiate the enhanced model through the registry."""
     model_config = load_toml("configs/model.dgcmfnet_V2.toml")["model"]
@@ -262,6 +294,11 @@ def test_dgcmfnet_v2_config_builds_registered_model():
     assert model.use_cg_gfm is True
     assert model.skip_fusion == "concat"
     assert model.unet_bottleneck_dropout == 0.2
+    assert model.fg_gims["2"].modality_aware is True
+    assert model.fg_gims["2"].use_relation_bias is True
+    assert model.fg_gims["2"].edge_mode == "all"
+    assert tuple(model.fg_gims["2"].modality_embedding.shape) == (4, 64)
+    assert tuple(model.fg_gims["2"].relation_bias.shape) == (4, 4, 4)
     assert model.decoder_frequency_position == "decoder_feature"
     assert model.decoder.decoder_feature_channels == [1024, 512, 256, 128, 64, 32]
     assert model.decoder.frequency_stage_mapping == ((0, 3), (1, 4), (2, 5))

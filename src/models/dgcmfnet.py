@@ -147,6 +147,10 @@ class FineGrainedGraphInteractionModule(nn.Module):
         num_heads: int = 4,
         pool_size: tuple[int, int, int] = (4, 4, 4),
         window_size: tuple[int, int, int] | None = None,
+        num_modalities: int | None = None,
+        modality_aware: bool = False,
+        relation_bias: bool = False,
+        edge_mode: str = "all",
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
@@ -157,6 +161,12 @@ class FineGrainedGraphInteractionModule(nn.Module):
         self.num_heads = num_heads
         self.pool_size = tuple(pool_size)
         self.num_nodes = math.prod(self.pool_size)
+        self.edge_mode = self._validate_edge_mode(edge_mode)
+        self.num_modalities = None if num_modalities is None else int(num_modalities)
+        self.modality_aware = bool(modality_aware)
+        self.use_relation_bias = bool(relation_bias)
+        if (self.modality_aware or self.use_relation_bias) and self.num_modalities is None:
+            raise ValueError("num_modalities is required for modality-aware FG-GIM")
 
         # Default window: if not given, use pool_size (i.e. dense spatial graph).
         # The paper calls for a *sparse* neighbourhood, so providing a value
@@ -165,6 +175,16 @@ class FineGrainedGraphInteractionModule(nn.Module):
 
         # ---- Shared projection  W : C → E  (Eq 3) ----
         self.W = nn.Linear(in_channels, embed_dim, bias=False)
+
+        self.modality_embedding: nn.Parameter | None = None
+        if self.modality_aware:
+            self.modality_embedding = nn.Parameter(torch.zeros(self.num_modalities, embed_dim))
+
+        self.relation_bias: nn.Parameter | None = None
+        if self.use_relation_bias:
+            self.relation_bias = nn.Parameter(
+                torch.zeros(self.num_modalities, self.num_modalities, num_heads)
+            )
 
         head_dim = embed_dim // num_heads
 
@@ -190,6 +210,19 @@ class FineGrainedGraphInteractionModule(nn.Module):
         # Lazy cache for the [M·N, M·N] boolean adjacency mask.
         self._graph_mask: torch.Tensor | None = None
         self._graph_mask_shape: tuple[int, int] | None = None
+
+    @staticmethod
+    def _validate_edge_mode(edge_mode: str) -> str:
+        edge_mode = edge_mode.strip().lower()
+        valid_modes = {"all", "no_self", "cross_modal", "aligned_cross"}
+        if edge_mode not in valid_modes:
+            expected = ", ".join(sorted(valid_modes))
+            raise ValueError(f"Unknown FG-GIM edge_mode {edge_mode}. Expected one of {expected}.")
+        return edge_mode
+
+    @staticmethod
+    def _modality_ids(M: int, N: int, device: torch.device) -> torch.Tensor:
+        return torch.arange(M, device=device).repeat_interleave(N)
 
     # ------------------------------------------------------------------
     # Helper: sparse spatial mask
@@ -229,8 +262,23 @@ class FineGrainedGraphInteractionModule(nn.Module):
             (dist[..., 0] <= rd) & (dist[..., 1] <= rh) & (dist[..., 2] <= rw)
         )  # [N, N]
 
-        # Expand to the full graph (cross-modal): repeat M times along both axes
-        return spatial_mask.repeat(M, M)  # [M·N, M·N]
+        # Expand to the full graph. Node order is grouped by modality:
+        # [(m=0, i=0..N-1), (m=1, i=0..N-1), ...].
+        graph_mask = spatial_mask.repeat(M, M)  # [M·N, M·N]
+        if self.edge_mode == "all":
+            return graph_mask
+
+        total = M * N
+        modality_ids = self._modality_ids(M, N, device)
+        same_modality = modality_ids.unsqueeze(1) == modality_ids.unsqueeze(0)
+        if self.edge_mode == "no_self":
+            return graph_mask & ~torch.eye(total, dtype=torch.bool, device=device)
+        if self.edge_mode == "cross_modal":
+            return graph_mask & ~same_modality
+
+        node_ids = torch.arange(N, device=device).repeat(M)
+        same_spatial_node = node_ids.unsqueeze(1) == node_ids.unsqueeze(0)
+        return (~same_modality) & same_spatial_node
 
     # ------------------------------------------------------------------
     # Forward
@@ -247,6 +295,8 @@ class FineGrainedGraphInteractionModule(nn.Module):
         M = len(features)
         B, C, D, H, W = features[0].shape
         device = features[0].device
+        if self.num_modalities is not None and M != self.num_modalities:
+            raise ValueError(f"Expected {self.num_modalities} modalities, got {M}")
         pd, ph, pw = self.pool_size
         N = self.num_nodes
         total = M * N
@@ -279,6 +329,9 @@ class FineGrainedGraphInteractionModule(nn.Module):
         # 3. Project to shared embedding (Eq 3):  h = W z
         # ----------------------------------------------------------------
         h = self.W(z)  # [B, total, E]
+        modality_ids = self._modality_ids(M, N, device)
+        if self.modality_embedding is not None:
+            h = h + self.modality_embedding[modality_ids].unsqueeze(0).to(dtype=h.dtype)
         h = h.view(B, total, n_heads, head_dim)  # [B, total, H, d]
 
         # ----------------------------------------------------------------
@@ -289,8 +342,15 @@ class FineGrainedGraphInteractionModule(nn.Module):
         score_src = (h * self.a_left.view(1, 1, n_heads, head_dim)).sum(dim=-1)   # [B, total, H]
         score_dst = (h * self.a_right.view(1, 1, n_heads, head_dim)).sum(dim=-1)  # [B, total, H]
 
-        # Pairwise scores (dense, decomposed):  [B, total, total, H]
+        # Pairwise scores (dense, decomposed): [B, total, total, H].
+        # Optional relation bias lets the module distinguish source/target
+        # modality pairs, e.g. FLAIR->T2 versus T1ce->T1.
         e = score_src.unsqueeze(2) + score_dst.unsqueeze(1)
+        if self.relation_bias is not None:
+            relation_bias = self.relation_bias[
+                modality_ids.unsqueeze(1), modality_ids.unsqueeze(0)
+            ]
+            e = e + relation_bias.unsqueeze(0).to(dtype=e.dtype)
         e = self.leaky_relu(e)
 
         # ----------------------------------------------------------------
@@ -818,6 +878,9 @@ class DGCMFNet(nn.Module):
         cg_gfm_pos_grid_size: tuple[int, int, int] = (4, 4, 4),
         use_cg_gfm: bool = True,
         dropout: float = 0.0,
+        fg_gim_modality_aware: bool = False,
+        fg_gim_relation_bias: bool = False,
+        fg_gim_edge_mode: str = "all",
         unet_bottleneck_dropout: float = 0.0,
         decoder_type: str = "standard",
         decoder_frequency_position: str = "decoder_feature",
@@ -884,6 +947,10 @@ class DGCMFNet(nn.Module):
                     f"fg_gim_pool_sizes[{stage}]",
                 ),
                 window_size=fg_gim_window_size,
+                num_modalities=num_modalities,
+                modality_aware=fg_gim_modality_aware,
+                relation_bias=fg_gim_relation_bias,
+                edge_mode=fg_gim_edge_mode,
                 dropout=dropout,
             )
 
