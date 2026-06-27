@@ -210,6 +210,42 @@ def test_dgcmfnet_v2_calls_fggim_cggfm_and_frequency_guidance():
     ]
 
 
+def test_dgcmfnet_v2_can_use_compressed_fggim_auxiliary_skip_channels():
+    """FG-GIM can preserve raw skip features without widening the decoder."""
+    from models.shared_encoder_concat_unet import DGCMFNetV2
+
+    model = DGCMFNetV2(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=1,
+        fg_gim_stages=[0, 4],
+        fg_gim_auxiliary_skip=True,
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        fg_gim_pool_size=(1, 1, 1),
+        use_cg_gfm=False,
+        decoder_type="standard",
+    )
+    model.eval()
+
+    assert model.fg_gim_auxiliary_skip is True
+    assert model.fg_gim_auxiliary_stages == {0, 4}
+    assert set(model.fg_gim_auxiliary_fusions.keys()) == {"0", "4"}
+    assert [fusion.out_channels for fusion in model.level_fusions] == [2, 4, 8, 16, 32, 64]
+    assert model.decoder.decoder_feature_channels == [64, 32, 16, 8, 4, 2]
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 33, 33, 33),
+        label=torch.zeros(1, 33, 33, 33).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 33, 33, 33)
+
+
 def test_dgcmfnet_v2_config_builds_registered_model():
     """The dgcmfnet_V2 TOML config should instantiate the enhanced model through the registry."""
     model_config = load_toml("configs/model.dgcmfnet_V2.toml")["model"]
@@ -217,9 +253,12 @@ def test_dgcmfnet_v2_config_builds_registered_model():
     model = create_default_registries().models.create(model_name, **model_config)
 
     assert model_name == "dgcmfnet_V2"
-    assert model.fg_gim_stages == [0, 1, 2, 3, 4, 5]
-    assert model.fg_gims["5"].embed_dim == 256
-    assert model.fg_gims["5"].pool_size == (2, 2, 2)
+    assert model.fg_gim_stages == [2, 3, 4]
+    assert model.fg_gim_auxiliary_skip is True
+    assert model.fg_gim_auxiliary_stages == {2, 3, 4}
+    assert set(model.fg_gim_auxiliary_fusions.keys()) == {"2", "3", "4"}
+    assert model.fg_gims["4"].embed_dim == 256
+    assert model.fg_gims["4"].pool_size == (8, 8, 8)
     assert model.use_cg_gfm is True
     assert model.skip_fusion == "concat"
     assert model.unet_bottleneck_dropout == 0.2
@@ -247,7 +286,7 @@ def test_baseline_v2_config_builds_plain_backbone():
     assert len(model.fg_gims) == 0
     assert model.use_cg_gfm is False
     assert model.skip_fusion == "concat"
-    assert model.unet_bottleneck_dropout == 0.0
+    assert model.unet_bottleneck_dropout == 0.2
     assert model.decoder.frequency_stage_mapping == ()
     assert len(model.decoder.frequency_guidance) == 0
     assert model.decoder.decoder_feature_channels == [1024, 512, 256, 128, 64, 32]

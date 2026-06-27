@@ -28,6 +28,6 @@ cg_gfm_patch_size = [1, 1, 1]
 cg_gfm_pos_grid_size = [4, 4, 4]
 
 skip_fusion = "concat"
-dropout = 0.2
+dropout = 0.0
 unet_bottleneck_dropout = 0.2
 decoder_type = "standard"

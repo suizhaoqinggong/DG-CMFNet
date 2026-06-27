@@ -126,6 +126,22 @@ class ModalityLevelFusion3d(nn.Module):
         return self.proj(torch.cat(features, dim=1))
 
 
+class AuxiliarySkipFusion3d(nn.Module):
+    """Compress raw and refined skip features back to the original channel width."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        self.proj = nn.Sequential(
+            nn.Conv3d(self.channels * 2, self.channels, kernel_size=1, bias=False),
+            nn.BatchNorm3d(self.channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, raw: torch.Tensor, refined: torch.Tensor) -> torch.Tensor:
+        return self.proj(torch.cat([raw, refined], dim=1))
+
+
 class ConvolutionBlock3d(nn.Module):
     """Conv3d -> InstanceNorm3d -> LeakyReLU."""
 
@@ -522,6 +538,7 @@ class BaselineV2(SharedEncoderConcatUNet):
         fg_gim_pool_size: Sequence[int] = (4, 4, 4),
         fg_gim_pool_sizes: Optional[Union[Sequence[Sequence[int]], Mapping[Any, Sequence[int]]]] = None,
         fg_gim_window_size: Optional[Sequence[int]] = None,
+        fg_gim_auxiliary_skip: bool = False,
         use_cg_gfm: bool = False,
         cg_gfm_embed_dim: int = 256,
         cg_gfm_num_heads: int = 8,
@@ -568,6 +585,10 @@ class BaselineV2(SharedEncoderConcatUNet):
         self.fg_gim_stages = (
             [] if fg_gim_stages is None else [int(stage) for stage in fg_gim_stages]
         )
+        self.fg_gim_auxiliary_skip = bool(fg_gim_auxiliary_skip)
+        self.fg_gim_auxiliary_stages = {
+            stage for stage in self.fg_gim_stages if stage < self.bottleneck_stage
+        } if self.fg_gim_auxiliary_skip else set()
         stage_embed_dims = _resolve_stage_values(
             stages=self.fg_gim_stages,
             default=fg_gim_embed_dim,
@@ -588,6 +609,7 @@ class BaselineV2(SharedEncoderConcatUNet):
             else _normalize_3d_tuple(fg_gim_window_size, "fg_gim_window_size")
         )
         self.fg_gims = nn.ModuleDict()
+        self.fg_gim_auxiliary_fusions = nn.ModuleDict()
         for stage in self.fg_gim_stages:
             if stage not in channels_at_stage:
                 raise ValueError(f"Invalid FG-GIM stage {stage}; expected one of {valid_stages}")
@@ -599,6 +621,10 @@ class BaselineV2(SharedEncoderConcatUNet):
                 window_size=normalized_window_size,
                 dropout=float(dropout),
             )
+            if stage in self.fg_gim_auxiliary_stages:
+                self.fg_gim_auxiliary_fusions[str(stage)] = AuxiliarySkipFusion3d(
+                    channels=channels_at_stage[stage]
+                )
 
         self.use_cg_gfm = bool(use_cg_gfm)
         if self.use_cg_gfm:
@@ -684,7 +710,13 @@ class BaselineV2(SharedEncoderConcatUNet):
             stage_features = [features[stage] for features in modality_features]
             refined_features = self.fg_gims[str(stage)](stage_features)
             for modality_idx, refined_feature in enumerate(refined_features):
-                modality_features[modality_idx][stage] = refined_feature
+                if stage in self.fg_gim_auxiliary_stages:
+                    modality_features[modality_idx][stage] = self.fg_gim_auxiliary_fusions[str(stage)](
+                        stage_features[modality_idx],
+                        refined_feature,
+                    )
+                else:
+                    modality_features[modality_idx][stage] = refined_feature
 
         if self.use_cg_gfm:
             bottleneck_features = [features[self.bottleneck_stage] for features in modality_features]
@@ -724,6 +756,7 @@ class DGCMFNetV2(BaselineV2):
         fg_gim_pool_size: Sequence[int] = (4, 4, 4),
         fg_gim_pool_sizes: Optional[Union[Sequence[Sequence[int]], Mapping[Any, Sequence[int]]]] = None,
         fg_gim_window_size: Optional[Sequence[int]] = None,
+        fg_gim_auxiliary_skip: bool = False,
         use_cg_gfm: bool = True,
         cg_gfm_embed_dim: int = 256,
         cg_gfm_num_heads: int = 8,
@@ -758,6 +791,7 @@ class DGCMFNetV2(BaselineV2):
             fg_gim_pool_size=fg_gim_pool_size,
             fg_gim_pool_sizes=fg_gim_pool_sizes,
             fg_gim_window_size=fg_gim_window_size,
+            fg_gim_auxiliary_skip=fg_gim_auxiliary_skip,
             use_cg_gfm=use_cg_gfm,
             cg_gfm_embed_dim=cg_gfm_embed_dim,
             cg_gfm_num_heads=cg_gfm_num_heads,
