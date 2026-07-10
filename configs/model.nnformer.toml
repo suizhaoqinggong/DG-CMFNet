@@ -12,3 +12,6 @@ deep_supervision = false
 drop_rate = 0.0
 attn_drop_rate = 0.0
 drop_path_rate = 0.2
+
+[task]
+loss = "dc_and_ce"

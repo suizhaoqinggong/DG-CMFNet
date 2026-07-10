@@ -27,3 +27,6 @@ conv_bias = true
 norm_op = "instance_norm"
 nonlin = "leaky_relu"
 deep_supervision = false
+
+[task]
+loss = "dc_and_ce"

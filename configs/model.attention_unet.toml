@@ -10,3 +10,7 @@ channel_multipliers = [1, 2, 4, 8, 16]
 norm = "instance_norm"
 dropout = 0.0
 attention_intermediate_ratio = 0.5
+
+[task]
+loss = "bce_focal"
+loss_gamma = 0.0

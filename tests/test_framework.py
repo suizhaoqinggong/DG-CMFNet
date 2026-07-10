@@ -22,7 +22,13 @@ def test_registry_creation():
     """Test that default registries are created and populated."""
     registries = create_default_registries()
     assert "simple_net" in registries.models
+    assert "unet" in registries.models
+    assert "resunet" in registries.models
+    assert "dense_unet" in registries.models
     assert "attention_unet" in registries.models
+    assert "transbts" in registries.models
+    assert "nestedformer" in registries.models
+    assert "slim_unetr" in registries.models
     assert "segformer3d" in registries.models
     assert "nnunet" in registries.models
     assert "vtunet" in registries.models
@@ -99,6 +105,53 @@ def test_attention_unet_returns_framework_logits_shape():
 
     assert outputs.shape == (1, 3, 32, 32, 32)
     assert len(model.attention_gates) == 4
+
+
+def test_unet_family_models_return_framework_logits_shape():
+    """Framework-native U-Net variants should expose dense logits."""
+    from models.unet_variants import DenseUNet3D, ResUNet3D, UNet3D
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 16, 16, 16),
+        label=torch.zeros(1, 16, 16, 16).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    models = [
+        UNet3D(num_classes=3, num_modalities=2, base_ch=2, channel_multipliers=[1, 2, 4]),
+        ResUNet3D(num_classes=3, num_modalities=2, base_ch=2, channel_multipliers=[1, 2, 4]),
+        DenseUNet3D(
+            num_classes=3,
+            num_modalities=2,
+            base_ch=2,
+            channel_multipliers=[1, 2, 4],
+            dense_growth_rate=2,
+            dense_layers=2,
+        ),
+    ]
+
+    for model in models:
+        model.eval()
+        with torch.no_grad():
+            outputs = model(batch)
+        assert outputs.shape == (1, 3, 16, 16, 16)
+
+
+def test_brats_region_outputs_postprocess_to_framework_probabilities():
+    """NestedFormer-style TC/WT/ET outputs should feed existing 4-class BraTS metrics."""
+    from tasks.segmentation import SegmentationTask
+
+    task = SegmentationTask(num_classes=4, loss="brats_sigmoid_region_dice")
+    outputs = torch.tensor(
+        [[[[[-4.0]]], [[[4.0]]], [[[-4.0]]]]],
+        dtype=torch.float32,
+    )
+
+    probs = task.postprocess_outputs(outputs)
+
+    assert probs.shape == (1, 4, 1, 1, 1)
+    assert torch.allclose(probs.sum(dim=1), torch.ones(1, 1, 1, 1), atol=1e-6)
+    assert int(torch.argmax(probs, dim=1).item()) == 2
 
 
 def test_dgcmfnet_v2_returns_framework_logits_shape():
@@ -837,6 +890,50 @@ def test_dc_and_ce_accepts_framework_segmentation_label_shape():
 
     assert torch.isfinite(loss)
     assert torch.isfinite(loss_with_channel)
+
+
+def test_brats_region_dice_loss_accepts_framework_logits_and_labels():
+    """SegFormer3D-style region Dice should work with 4-class framework logits."""
+    from framework.losses.brats_original import BraTSRegionDiceLoss
+
+    loss_fn = BraTSRegionDiceLoss()
+    logits = torch.randn(1, 4, 3, 3, 3, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 3, 3, 3))
+
+    loss = loss_fn(logits, targets)
+
+    assert torch.isfinite(loss)
+    assert set(loss_fn.get_last_components()) == {"loss_dice"}
+
+
+def test_brats_edice_loss_records_dice_and_bce_components():
+    """VT-UNet EDice adaptation should expose Dice and BCE components."""
+    from framework.losses.brats_original import BraTSEDiceLoss
+
+    loss_fn = BraTSEDiceLoss()
+    logits = torch.randn(1, 4, 3, 3, 3, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 3, 3, 3))
+
+    loss = loss_fn(logits, targets)
+    components = loss_fn.get_last_components()
+
+    assert torch.isfinite(loss)
+    assert set(components) == {"loss_dice", "loss_bce"}
+
+
+def test_multilabel_bce_focal_gamma_zero_matches_bce_with_logits():
+    """Attention U-Net default focal gamma=0 should reduce to BCEWithLogits."""
+    from framework.losses.brats_original import MultiLabelBCEFocalLoss
+
+    loss_fn = MultiLabelBCEFocalLoss(num_classes=4, gamma=0.0)
+    logits = torch.randn(1, 4, 2, 2, 2, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 2, 2, 2))
+
+    loss = loss_fn(logits, targets)
+    one_hot = torch.nn.functional.one_hot(targets, num_classes=4).movedim(-1, 1).to(logits.dtype)
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(logits, one_hot)
+
+    assert torch.isclose(loss, expected)
 
 
 def test_brats_label_remap_preserves_gli_label_3_as_et():

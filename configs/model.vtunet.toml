@@ -31,3 +31,6 @@ use_checkpoint = false
 # path and flip load_pretrain to true if you later add the Swin checkpoint.
 pretrain_ckpt = ""
 load_pretrain = false
+
+[task]
+loss = "dc_and_ce"
