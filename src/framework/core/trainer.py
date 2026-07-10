@@ -225,7 +225,7 @@ class Trainer:
             warmup_loss.backward()
         self.optimizer.zero_grad()
         if device_type == "cuda":
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(self.device)
         self._print("CUDA warmup complete, starting training...")
 
         epochs_no_improve = 0
