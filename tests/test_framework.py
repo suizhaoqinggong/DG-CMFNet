@@ -1,6 +1,7 @@
 """Integration tests for the framework template."""
 
 import torch
+import torch.nn as nn
 
 from data_adapters.dummy_adapter import DummyDataAdapter
 from framework.contracts.types import Batch
@@ -12,6 +13,7 @@ from framework.registry.defaults import create_default_registries
 from framework.registry.factories import (
     build_component_bundle,
     load_merged_experiment_config,
+    load_toml,
 )
 from models.simple_net import SimpleNet
 from tasks.classification import ClassificationTask
@@ -21,6 +23,20 @@ def test_registry_creation():
     """Test that default registries are created and populated."""
     registries = create_default_registries()
     assert "simple_net" in registries.models
+    assert "unet" in registries.models
+    assert "resunet" in registries.models
+    assert "dense_unet" in registries.models
+    assert "attention_unet" in registries.models
+    assert "transbts" in registries.models
+    assert "nestedformer" in registries.models
+    assert "slim_unetr" in registries.models
+    assert "segformer3d" in registries.models
+    assert "nnunet" in registries.models
+    assert "vtunet" in registries.models
+    assert "swinunetr" in registries.models
+    assert "baseline_V2" in registries.models
+    assert "dgcmfnet_V2" in registries.models
+    assert "shared_encoder_concat_unet" in registries.models
     assert "classification" in registries.tasks
     assert "dummy" in registries.data_adapters
     assert "accuracy" in registries.metrics
@@ -67,6 +83,512 @@ def test_dgcmfnet_uses_six_unet_levels_and_fggim_on_every_encoder_stage():
     assert outputs.shape == (1, 3, 32, 32, 32)
 
 
+def test_attention_unet_returns_framework_logits_shape():
+    """Attention U-Net should expose framework-native dense logits."""
+    from models.attention_unet import AttentionUNet
+
+    model = AttentionUNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        norm="batch_norm",
+    )
+    model.eval()
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 32, 32, 32)
+    assert len(model.attention_gates) == 4
+
+
+def test_unet_family_models_return_framework_logits_shape():
+    """Framework-native U-Net variants should expose dense logits."""
+    from models.unet_variants import DenseUNet3D, ResUNet3D, UNet3D
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 16, 16, 16),
+        label=torch.zeros(1, 16, 16, 16).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    models = [
+        UNet3D(num_classes=3, num_modalities=2, base_ch=2, channel_multipliers=[1, 2, 4]),
+        ResUNet3D(num_classes=3, num_modalities=2, base_ch=2, channel_multipliers=[1, 2, 4]),
+        DenseUNet3D(
+            num_classes=3,
+            num_modalities=2,
+            base_ch=2,
+            channel_multipliers=[1, 2, 4],
+            dense_growth_rate=2,
+            dense_layers=2,
+        ),
+    ]
+
+    for model in models:
+        model.eval()
+        with torch.no_grad():
+            outputs = model(batch)
+        assert outputs.shape == (1, 3, 16, 16, 16)
+
+
+def test_paper_unet_3d_preserves_original_level_widths_and_same_padded_shape():
+    """The registered U-Net is the paper architecture lifted to 3D."""
+    from models.unet_variants import PaperUNet3D
+
+    model = PaperUNet3D(num_classes=3, num_modalities=2, bottleneck_dropout=0.0).eval()
+    assert model.encoder_channels == (64, 128, 256, 512, 1024)
+    assert len(model.pools) == len(model.upconvs) == len(model.decoder_blocks) == 4
+    assert all(
+        isinstance(layer, nn.Conv3d) and layer.kernel_size == (3, 3, 3) and layer.padding == (1, 1, 1)
+        for block in model.encoder_blocks
+        for layer in (block.net[0], block.net[2])
+    )
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_brats_region_outputs_postprocess_to_framework_probabilities():
+    """NestedFormer-style TC/WT/ET outputs should feed existing 4-class BraTS metrics."""
+    from tasks.segmentation import SegmentationTask
+
+    task = SegmentationTask(num_classes=4, loss="brats_sigmoid_region_dice")
+    outputs = torch.tensor(
+        [[[[[-4.0]]], [[[4.0]]], [[[-4.0]]]]],
+        dtype=torch.float32,
+    )
+
+    probs = task.postprocess_outputs(outputs)
+
+    assert probs.shape == (1, 4, 1, 1, 1)
+    assert torch.allclose(probs.sum(dim=1), torch.ones(1, 1, 1, 1), atol=1e-6)
+    assert int(torch.argmax(probs, dim=1).item()) == 2
+
+
+def test_dgcmfnet_v2_returns_framework_logits_shape():
+    """dgcmfnet_V2 should expose framework-native dense logits with all DG-CMFNet modules enabled."""
+    from models.dgcmfnet import (
+        CoarseGrainedGlobalFusionModule,
+        FineGrainedGraphInteractionModule,
+    )
+    from models.shared_encoder_concat_unet import DGCMFNetV2
+
+    model = DGCMFNetV2(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=1,
+        fg_gim_stages=[0, 4],
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        fg_gim_pool_size=(1, 1, 1),
+        cg_gfm_embed_dim=8,
+        cg_gfm_num_heads=2,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+    )
+    model.eval()
+
+    assert set(model.fg_gims.keys()) == {"0", "4"}
+    assert all(isinstance(module, FineGrainedGraphInteractionModule) for module in model.fg_gims.values())
+    assert isinstance(model.cg_gfm, CoarseGrainedGlobalFusionModule)
+    assert model.decoder.frequency_stage_mapping == ((0, 3), (1, 4), (2, 5))
+    assert set(model.decoder.frequency_guidance.keys()) == {"0", "1", "2"}
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 33, 33, 33),
+        label=torch.zeros(1, 33, 33, 33).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 33, 33, 33)
+
+
+def test_dgcmfnet_v2_calls_fggim_cggfm_and_frequency_guidance():
+    """dgcmfnet_V2 should route modality lists through all three DG-CMFNet module types."""
+    from models.shared_encoder_concat_unet import DGCMFNetV2
+
+    class RecordingListModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[list[tuple[int, ...]]] = []
+
+        def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+            self.calls.append([tuple(feature.shape) for feature in features])
+            return features
+
+    class RecordingFrequencyModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+        def forward(self, boundary: torch.Tensor, semantic: torch.Tensor) -> torch.Tensor:
+            self.calls.append((tuple(boundary.shape), tuple(semantic.shape)))
+            return boundary
+
+    model = DGCMFNetV2(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=1,
+        fg_gim_stages=[0, 5],
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        fg_gim_pool_size=(1, 1, 1),
+        cg_gfm_embed_dim=8,
+        cg_gfm_num_heads=2,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+    )
+    fg_stage0 = RecordingListModule()
+    fg_stage5 = RecordingListModule()
+    cg_gfm = RecordingListModule()
+    frequency_recorders = [RecordingFrequencyModule() for _ in range(3)]
+    model.fg_gims["0"] = fg_stage0
+    model.fg_gims["5"] = fg_stage5
+    model.cg_gfm = cg_gfm
+    for key, recorder in zip(("0", "1", "2"), frequency_recorders):
+        model.decoder.frequency_guidance[key] = recorder
+    model.eval()
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 33, 33, 33),
+        label=torch.zeros(1, 33, 33, 33).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 33, 33, 33)
+    assert fg_stage0.calls == [[(1, 1, 33, 33, 33), (1, 1, 33, 33, 33)]]
+    assert fg_stage5.calls == [[(1, 32, 2, 2, 2), (1, 32, 2, 2, 2)]]
+    assert cg_gfm.calls == [[(1, 32, 2, 2, 2), (1, 32, 2, 2, 2)]]
+    assert [recorder.calls for recorder in frequency_recorders] == [
+        [((1, 8, 9, 9, 9), (1, 64, 2, 2, 2))],
+        [((1, 4, 17, 17, 17), (1, 32, 3, 3, 3))],
+        [((1, 2, 33, 33, 33), (1, 16, 5, 5, 5))],
+    ]
+
+
+def test_dgcmfnet_v2_can_use_compressed_fggim_auxiliary_skip_channels():
+    """FG-GIM can preserve raw skip features without widening the decoder."""
+    from models.shared_encoder_concat_unet import DGCMFNetV2
+
+    model = DGCMFNetV2(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=1,
+        fg_gim_stages=[0, 4],
+        fg_gim_auxiliary_skip=True,
+        fg_gim_embed_dim=8,
+        fg_gim_num_heads=2,
+        fg_gim_pool_size=(1, 1, 1),
+        use_cg_gfm=False,
+        decoder_type="standard",
+    )
+    model.eval()
+
+    assert model.fg_gim_auxiliary_skip is True
+    assert model.fg_gim_auxiliary_stages == {0, 4}
+    assert set(model.fg_gim_auxiliary_fusions.keys()) == {"0", "4"}
+    assert [fusion.out_channels for fusion in model.level_fusions] == [2, 4, 8, 16, 32, 64]
+    assert model.decoder.decoder_feature_channels == [64, 32, 16, 8, 4, 2]
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 33, 33, 33),
+        label=torch.zeros(1, 33, 33, 33).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 33, 33, 33)
+
+
+def test_fggim_can_use_modality_embeddings_relation_bias_and_cross_modal_edges():
+    """FG-GIM can expose modality identity and edge type to graph attention."""
+    from models.dgcmfnet import FineGrainedGraphInteractionModule
+
+    gim = FineGrainedGraphInteractionModule(
+        in_channels=4,
+        embed_dim=8,
+        num_heads=2,
+        pool_size=(2, 2, 1),
+        window_size=(3, 3, 1),
+        num_modalities=3,
+        modality_aware=True,
+        relation_bias=True,
+        edge_mode="cross_modal",
+    )
+    gim.eval()
+
+    assert gim.modality_embedding is not None
+    assert tuple(gim.modality_embedding.shape) == (3, 8)
+    assert gim.relation_bias is not None
+    assert tuple(gim.relation_bias.shape) == (3, 3, 2)
+    mask = gim._build_graph_mask(3, torch.device("cpu"))
+    assert mask.shape == (12, 12)
+    assert not mask[:4, :4].any()
+    assert mask[:4, 4:8].any()
+
+    features = [torch.randn(1, 4, 5, 5, 3) for _ in range(3)]
+    with torch.no_grad():
+        outputs = gim(features)
+    assert [output.shape for output in outputs] == [feature.shape for feature in features]
+
+
+def test_dgcmfnet_v2_config_builds_registered_model():
+    """The dgcmfnet_V2 TOML config should instantiate the enhanced model through the registry."""
+    model_config = load_toml("configs/model.dgcmfnet_V2.toml")["model"]
+    model_name = model_config.pop("name")
+    model = create_default_registries().models.create(model_name, **model_config)
+
+    assert model_name == "dgcmfnet_V2"
+    assert model.fg_gim_stages == [2, 3, 4]
+    assert model.fg_gim_auxiliary_skip is True
+    assert model.fg_gim_auxiliary_stages == {2, 3, 4}
+    assert set(model.fg_gim_auxiliary_fusions.keys()) == {"2", "3", "4"}
+    assert model.fg_gims["4"].embed_dim == 256
+    assert model.fg_gims["4"].pool_size == (8, 8, 8)
+    assert model.use_cg_gfm is True
+    assert model.skip_fusion == "concat"
+    assert model.unet_bottleneck_dropout == 0.2
+    assert model.fg_gims["2"].modality_aware is True
+    assert model.fg_gims["2"].use_relation_bias is True
+    assert model.fg_gims["2"].edge_mode == "all"
+    assert tuple(model.fg_gims["2"].modality_embedding.shape) == (4, 64)
+    assert tuple(model.fg_gims["2"].relation_bias.shape) == (4, 4, 4)
+    assert model.decoder_frequency_position == "decoder_feature"
+    assert model.decoder.decoder_feature_channels == [1024, 512, 256, 128, 64, 32]
+    assert model.decoder.frequency_stage_mapping == ((0, 3), (1, 4), (2, 5))
+    assert model.decoder.frequency_guidance["0"].gate_mode == "residual"
+
+
+def test_baseline_v2_config_builds_plain_backbone():
+    """The baseline_V2 TOML config should keep all DG-CMFNet modules disabled."""
+    from models.shared_encoder_concat_unet import BaselineV2
+
+    default_model = BaselineV2(num_classes=3, num_modalities=2, base_ch=1)
+    assert default_model.fg_gim_stages == []
+    assert default_model.use_cg_gfm is False
+    assert default_model.decoder.frequency_stage_mapping == ()
+
+    model_config = load_toml("configs/model.baseline_V2.toml")["model"]
+    model_name = model_config.pop("name")
+    model = create_default_registries().models.create(model_name, **model_config)
+
+    assert model_name == "baseline_V2"
+    assert model.fg_gim_stages == []
+    assert len(model.fg_gims) == 0
+    assert model.use_cg_gfm is False
+    assert model.skip_fusion == "concat"
+    assert model.unet_bottleneck_dropout == 0.2
+    assert model.decoder.frequency_stage_mapping == ()
+    assert len(model.decoder.frequency_guidance) == 0
+    assert model.decoder.decoder_feature_channels == [1024, 512, 256, 128, 64, 32]
+
+
+def test_baseline_v2_optional_concat_1x1_skip_fusion_forward_shape():
+    """baseline_V2 should still support concat_1x1 when an ablation needs that control."""
+    from models.shared_encoder_concat_unet import BaselineV2
+
+    model = BaselineV2(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=1,
+        fg_gim_stages=[],
+        use_cg_gfm=False,
+        skip_fusion="concat_1x1",
+        unet_bottleneck_dropout=0.2,
+        cg_gfm_embed_dim=8,
+        cg_gfm_num_heads=2,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+    )
+    model.eval()
+
+    assert [fusion.out_channels for fusion in model.level_fusions] == [1, 2, 4, 8, 16, 32]
+    assert model.decoder.decoder_feature_channels == [32, 16, 8, 4, 2, 1]
+    assert isinstance(model.bottleneck_dropout, torch.nn.Dropout3d)
+    assert model.bottleneck_dropout.p == 0.2
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 33, 33, 33),
+        label=torch.zeros(1, 33, 33, 33).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 33, 33, 33)
+
+
+def test_segformer3d_adapter_returns_framework_logits_shape():
+    """SegFormer3D adapter should expose framework-native dense logits."""
+    from models.segformer3d_adapter import SegFormer3DAdapter
+
+    model = SegFormer3DAdapter(
+        num_classes=3,
+        num_modalities=2,
+        sr_ratios=[4, 2, 1, 1],
+        embed_dims=[4, 8, 16, 32],
+        patch_kernel_size=[7, 3, 3, 3],
+        patch_stride=[4, 2, 2, 2],
+        patch_padding=[3, 1, 1, 1],
+        mlp_ratios=[2, 2, 2, 2],
+        num_heads=[1, 2, 4, 4],
+        depths=[1, 1, 1, 1],
+        decoder_head_embedding_dim=8,
+    )
+    model.eval()
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 16, 16, 16),
+        label=torch.zeros(1, 16, 16, 16).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 16, 16, 16)
+
+
+def test_swinunetr_adapter_returns_framework_logits_shape():
+    """Swin UNETR adapter should expose framework-native dense logits."""
+    import importlib.util
+
+    import pytest
+
+    if importlib.util.find_spec("monai") is None:
+        pytest.skip("MONAI is not installed in this environment")
+
+    from models.swinunetr_adapter import SwinUNETRAdapter
+
+    model = SwinUNETRAdapter(
+        num_classes=3,
+        num_modalities=2,
+        img_size=(32, 32, 32),
+        feature_size=12,
+        depths=[1, 1, 1, 1],
+        num_heads=[1, 1, 1, 1],
+        window_size=(2, 2, 2),
+        norm_name="batch",
+        use_checkpoint=False,
+    )
+    model.eval()
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_swinbts_returns_direct_tc_wt_et_region_logits():
+    """SwinBTS must implement its paper-specific region head, not SwinUNETR."""
+    from models.swinbts import SwinBTSAdapter
+
+    model = SwinBTSAdapter(
+        num_modalities=2,
+        img_size=(32, 32, 32),
+        embed_dim=8,
+        depths=[1, 1, 1, 1],
+        num_heads=[1, 2, 4, 8],
+        window_size=2,
+        drop_path_rate=0.0,
+        etrans_depth=1,
+    )
+    model.eval()
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 32, 32, 32)
+    assert model.region_order == ("tc", "wt", "et")
+
+
+def test_swinbts_dice_ce_loss_uses_nested_bra_ts_regions():
+    """The SwinBTS loss should be near zero for exact TC/WT/ET predictions."""
+    from framework.losses.brats_original import SwinBTSDiceCELoss
+
+    targets = torch.tensor([[[[0, 1], [2, 3]]]])
+    logits = torch.tensor(
+        [[[[[-12.0, 12.0], [-12.0, 12.0]]], [[[-12.0, 12.0], [12.0, 12.0]]], [[[-12.0, -12.0], [-12.0, 12.0]]]]]
+    )
+    assert SwinBTSDiceCELoss()(logits, targets).item() < 1e-3
+
+
+def test_vtunet_adapter_returns_framework_logits_shape():
+    """VT-UNet adapter should expose framework-native dense logits."""
+    from pathlib import Path
+
+    import pytest
+
+    from models.vtunet_adapter import VTUNetAdapter
+
+    source_root = Path("/home/cjh/VT-UNet/VTUNet")
+    if not source_root.exists():
+        pytest.skip("External VT-UNet source tree is not available in this environment")
+
+    model = VTUNetAdapter(
+        num_classes=4,
+        num_modalities=4,
+        source_root=str(source_root),
+        img_size=(128, 128, 128),
+        embed_dim=3,
+        depths=[1, 1, 1, 1],
+        depths_decoder=[1, 1, 1, 1],
+        num_heads=[1, 1, 1, 1],
+        window_size=(2, 2, 2),
+        drop_path_rate=0.0,
+        load_pretrain=False,
+    )
+    model.eval()
+
+    batch = Batch(
+        signal=torch.randn(1, 4, 128, 128, 128),
+        label=torch.zeros(1, 128, 128, 128).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 4, 128, 128, 128)
+
+
 def test_dgcmfnet_dropout_parameter_reaches_fggim_and_cggfm():
     """DG-CMFNet dropout config should activate MC-dropout-capable modules."""
     from torch import nn
@@ -95,6 +617,149 @@ def test_dgcmfnet_dropout_parameter_reaches_fggim_and_cggfm():
     assert [module.p for module in block.mlp if isinstance(module, nn.Dropout)] == [0.25, 0.25]
 
 
+def test_dgcmfnet_unet_bottleneck_dropout_uses_dropout3d_independently():
+    """UNet backbone MC dropout should use spatial 3D dropout separately from graph/transformer dropout."""
+    from torch import nn
+
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[],
+        cg_gfm_embed_dim=16,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+        dropout=0.25,
+        unet_bottleneck_dropout=0.1,
+    )
+
+    assert model.unet_bottleneck_dropout == 0.1
+    assert all(isinstance(encoder.bottleneck_dropout, nn.Dropout3d) for encoder in model.encoders)
+    assert [encoder.bottleneck_dropout.p for encoder in model.encoders] == [0.1, 0.1]
+
+    block = model.cg_gfm.transformer_blocks[0]
+    assert block.attn.dropout == 0.25
+    assert [module.p for module in block.mlp if isinstance(module, nn.Dropout)] == [0.25, 0.25]
+
+    default_model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[],
+        cg_gfm_embed_dim=16,
+        cg_gfm_num_heads=4,
+        cg_gfm_num_layers=1,
+        cg_gfm_patch_size=(1, 1, 1),
+        cg_gfm_pos_grid_size=(1, 1, 1),
+    )
+    assert all(isinstance(encoder.bottleneck_dropout, nn.Identity) for encoder in default_model.encoders)
+
+
+def test_dgcmfnet_can_disable_cggfm_for_ablation():
+    """CG-GFM can be removed entirely for ablation runs."""
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[],
+        use_cg_gfm=False,
+        decoder_type="standard",
+    )
+    model.eval()
+
+    assert model.use_cg_gfm is False
+    assert model.cg_gfm is None
+    assert not any(name.startswith("cg_gfm.") for name, _ in model.named_parameters())
+
+    batch = Batch(signal=torch.randn(1, 2, 32, 32, 32), label=torch.zeros(1, 32, 32, 32).long(), id=["s1"], meta=[{}])
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_dgcmfnet_supports_concat_1x1_skip_fusion():
+    """Same-stage modality skips can be fused by learnable concat + 1x1 conv."""
+    from torch import nn
+
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[],
+        use_cg_gfm=False,
+        decoder_type="standard",
+        skip_fusion="concat_1x1",
+    )
+    model.eval()
+
+    assert model.skip_fusion_mode == "concat_1x1"
+    assert [fusion.mode for fusion in model.skip_fusions] == ["concat_1x1"] * 5
+    first_projection = model.skip_fusions[0].proj[0]
+    assert isinstance(first_projection, nn.Conv3d)
+    assert first_projection.in_channels == 4
+    assert first_projection.out_channels == 2
+
+    batch = Batch(signal=torch.randn(1, 2, 32, 32, 32), label=torch.zeros(1, 32, 32, 32).long(), id=["s1"], meta=[{}])
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_dgcmfnet_supports_raw_concat_skip_fusion():
+    """DGCMFNet can keep baseline-style raw modality concatenation into the decoder."""
+    from torch import nn
+
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=3,
+        num_modalities=2,
+        base_ch=2,
+        fg_gim_stages=[],
+        use_cg_gfm=False,
+        decoder_type="standard",
+        skip_fusion="concat",
+    )
+    model.eval()
+
+    assert model.skip_fusion_mode == "concat"
+    assert [fusion.out_channels for fusion in model.skip_fusions] == [4, 8, 16, 32, 64]
+    assert isinstance(model.bottleneck_fusion, nn.Identity)
+    assert model.bottleneck_out_channels == 128
+    assert model.decoder.decoder_feature_channels == [128, 64, 32, 16, 8, 4]
+
+    batch = Batch(signal=torch.randn(1, 2, 32, 32, 32), label=torch.zeros(1, 32, 32, 32).long(), id=["s1"], meta=[{}])
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_dgcmfnet_rejects_unknown_skip_fusion():
+    """Skip fusion config should fail fast for unsupported modes."""
+    import pytest
+
+    from models.dgcmfnet import DGCMFNet
+
+    with pytest.raises(ValueError, match="skip_fusion"):
+        DGCMFNet(
+            num_classes=3,
+            num_modalities=2,
+            base_ch=2,
+            fg_gim_stages=[],
+            use_cg_gfm=False,
+            decoder_type="standard",
+            skip_fusion="attention",
+        )
+
+
 def test_dgcmfnet_accepts_whiteboard_fggim_parameters():
     """Whiteboard FG-GIM setup uses C_l=8, N=512, and C'=32 at L1."""
     from models.dgcmfnet import DGCMFNet
@@ -117,6 +782,57 @@ def test_dgcmfnet_accepts_whiteboard_fggim_parameters():
     assert model.fg_gims["0"].embed_dim == 32
     assert model.fg_gims["0"].pool_size == (8, 8, 8)
     assert model.fg_gims["0"].num_nodes == 512
+
+
+def test_dgcmfnet_accepts_recommended_stagewise_fggim_parameters():
+    """Recommended FG-GIM setup uses stage-specific C' and pooled node counts."""
+    from models.dgcmfnet import DGCMFNet
+
+    model = DGCMFNet(
+        num_classes=4,
+        num_modalities=4,
+        base_ch=8,
+        fg_gim_stages=[0, 1, 2, 3, 4, 5],
+        fg_gim_embed_dims=[32, 64, 128, 128, 256, 256],
+        fg_gim_num_heads=4,
+        fg_gim_pool_sizes=[
+            (8, 8, 8),
+            (8, 8, 8),
+            (4, 4, 4),
+            (4, 4, 4),
+            (2, 2, 2),
+            (2, 2, 2),
+        ],
+        cg_gfm_embed_dim=256,
+        cg_gfm_num_heads=8,
+        cg_gfm_num_layers=1,
+    )
+
+    expected_channels = [8, 16, 32, 64, 128, 256]
+    expected_embed_dims = [32, 64, 128, 128, 256, 256]
+    expected_pool_sizes = [
+        (8, 8, 8),
+        (8, 8, 8),
+        (4, 4, 4),
+        (4, 4, 4),
+        (2, 2, 2),
+        (2, 2, 2),
+    ]
+
+    assert model.fg_gim_stages == [0, 1, 2, 3, 4, 5]
+    assert set(model.fg_gims.keys()) == {"0", "1", "2", "3", "4", "5"}
+    assert [
+        model.fg_gims[str(stage)].in_channels for stage in model.fg_gim_stages
+    ] == expected_channels
+    assert [
+        model.fg_gims[str(stage)].embed_dim for stage in model.fg_gim_stages
+    ] == expected_embed_dims
+    assert [
+        model.fg_gims[str(stage)].pool_size for stage in model.fg_gim_stages
+    ] == expected_pool_sizes
+    assert [
+        model.fg_gims[str(stage)].num_nodes for stage in model.fg_gim_stages
+    ] == [512, 512, 64, 64, 8, 8]
 
 
 def test_data_adapter():
@@ -240,6 +956,50 @@ def test_dc_and_ce_accepts_framework_segmentation_label_shape():
     assert torch.isfinite(loss_with_channel)
 
 
+def test_brats_region_dice_loss_accepts_framework_logits_and_labels():
+    """SegFormer3D-style region Dice should work with 4-class framework logits."""
+    from framework.losses.brats_original import BraTSRegionDiceLoss
+
+    loss_fn = BraTSRegionDiceLoss()
+    logits = torch.randn(1, 4, 3, 3, 3, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 3, 3, 3))
+
+    loss = loss_fn(logits, targets)
+
+    assert torch.isfinite(loss)
+    assert set(loss_fn.get_last_components()) == {"loss_dice"}
+
+
+def test_brats_edice_loss_records_dice_and_bce_components():
+    """VT-UNet EDice adaptation should expose Dice and BCE components."""
+    from framework.losses.brats_original import BraTSEDiceLoss
+
+    loss_fn = BraTSEDiceLoss()
+    logits = torch.randn(1, 4, 3, 3, 3, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 3, 3, 3))
+
+    loss = loss_fn(logits, targets)
+    components = loss_fn.get_last_components()
+
+    assert torch.isfinite(loss)
+    assert set(components) == {"loss_dice", "loss_bce"}
+
+
+def test_multilabel_bce_focal_gamma_zero_matches_bce_with_logits():
+    """Attention U-Net default focal gamma=0 should reduce to BCEWithLogits."""
+    from framework.losses.brats_original import MultiLabelBCEFocalLoss
+
+    loss_fn = MultiLabelBCEFocalLoss(num_classes=4, gamma=0.0)
+    logits = torch.randn(1, 4, 2, 2, 2, requires_grad=True)
+    targets = torch.randint(0, 4, (1, 2, 2, 2))
+
+    loss = loss_fn(logits, targets)
+    one_hot = torch.nn.functional.one_hot(targets, num_classes=4).movedim(-1, 1).to(logits.dtype)
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(logits, one_hot)
+
+    assert torch.isclose(loss, expected)
+
+
 def test_brats_label_remap_preserves_gli_label_3_as_et():
     """BraTS GLI uses label 3 for ET, while older BraTS variants may use label 4."""
     import numpy as np
@@ -294,6 +1054,37 @@ def test_brats_split_keeps_related_suffixes_together_and_allows_empty_test(tmp_p
     }
 
 
+def test_brats_split_uses_fixed_validation_ids_file(tmp_path):
+    from data_adapters.brats_adapter import BraTSDataAdapter
+
+    case_ids = [
+        "BraTS20_Training_001",
+        "BraTS20_Training_002",
+        "BraTS20_Training_003",
+        "BraTS20_Training_004",
+    ]
+    for case_id in case_ids:
+        (tmp_path / case_id).mkdir()
+
+    val_ids_file = tmp_path / "val_ids.txt"
+    val_ids_file.write_text("BraTS20_Training_002\nBraTS20_Training_004\n")
+
+    adapter = BraTSDataAdapter(
+        root_dir=str(tmp_path),
+        use_preprocessed=True,
+        preprocessed_dir=str(tmp_path),
+        val_ratio=0.0,
+        test_ratio=0.0,
+        val_ids_file=str(val_ids_file),
+    )
+    adapter.prepare()
+    train_ds, val_ds, test_ds = adapter.get_splits()
+
+    assert train_ds.case_ids == ["BraTS20_Training_001", "BraTS20_Training_003"]
+    assert val_ds.case_ids == ["BraTS20_Training_002", "BraTS20_Training_004"]
+    assert test_ds.case_ids == []
+
+
 def test_experiment_seed_controls_data_adapter_when_data_seed_is_missing():
     """The experiment seed should drive data splitting unless [data].seed overrides it."""
     config = {
@@ -328,6 +1119,47 @@ def test_experiment_seed_controls_data_adapter_when_data_seed_is_missing():
     bundle = build_component_bundle(config, create_default_registries())
 
     assert bundle.data_adapter.seed == 123
+
+
+def test_data_seed_controls_data_adapter_when_experiment_seed_is_missing():
+    """A fixed [data].seed should keep splits stable while training seed is unset."""
+    config = {
+        "experiment": {
+            "name": "seed-test",
+            "class_names": ["negative", "positive"],
+        },
+        "data": {
+            "adapter": "dummy",
+            "seed": 37,
+            "num_samples": 20,
+            "input_dim": 8,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "model": {
+            "name": "simple_net",
+            "input_dim": 8,
+        },
+        "task": {
+            "name": "classification",
+        },
+        "optimizer": {
+            "name": "adam",
+            "lr": 1e-3,
+        },
+        "metrics": {
+            "params": {},
+        },
+    }
+
+    bundle = build_component_bundle(config, create_default_registries())
+
+    assert bundle.data_adapter.seed == 37
+
+
+def test_trainer_seed_defaults_to_unset():
+    """Training should not set global RNG state when [experiment].seed is omitted."""
+    assert TrainerSettings().seed is None
 
 
 def test_distributed_context_detects_torchrun_environment(monkeypatch):
@@ -376,6 +1208,40 @@ def test_component_bundle_uses_distributed_sampler_for_training_only():
     assert bundle.train_loader.sampler.num_replicas == 2
     assert not isinstance(bundle.val_loader.sampler, DistributedSampler)
     assert not isinstance(bundle.test_loader.sampler, DistributedSampler)
+
+
+def test_missing_experiment_seed_uses_broadcast_sampler_seed_in_ddp(monkeypatch):
+    """DDP sampler shuffling should stay consistent across ranks without a training seed."""
+    from torch.utils.data.distributed import DistributedSampler
+
+    import framework.registry.factories as factories
+    from framework.core.distributed import DistributedContext
+
+    monkeypatch.setattr(factories.random, "randrange", lambda upper: 9876)
+    monkeypatch.setattr(factories, "broadcast_object", lambda value, context: value)
+
+    config = {
+        "experiment": {"name": "ddp-test", "class_names": ["a", "b"]},
+        "data": {
+            "adapter": "dummy",
+            "seed": 37,
+            "num_samples": 20,
+            "input_dim": 8,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "model": {"name": "simple_net", "input_dim": 8},
+        "task": {"name": "classification"},
+        "optimizer": {"name": "adam", "lr": 1e-3},
+        "metrics": {"params": {}},
+    }
+    context = DistributedContext(enabled=True, rank=0, local_rank=0, world_size=2, device=torch.device("cpu"))
+
+    bundle = build_component_bundle(config, create_default_registries(), distributed_context=context)
+
+    assert bundle.data_adapter.seed == 37
+    assert isinstance(bundle.train_loader.sampler, DistributedSampler)
+    assert bundle.train_loader.sampler.seed == 9876
 
 
 def test_average_metric_dict_returns_averaged_metrics(monkeypatch):
@@ -438,14 +1304,168 @@ def test_cg_gfm_positional_embedding_is_registered_before_forward():
     assert any(params["cg_gfm.pos_embed"] is p for p in optimizer_params)
 
 
-def test_frequency_guided_decoder_preserves_output_shape():
-    """Frequency-guided decoder should be drop-in shape compatible with the shared decoder."""
-    from models.dgcmfnet import FrequencyGuidedUp3d, SharedDecoder
+def test_frequency_guidance_uses_semantic_low_to_enhance_boundary_high():
+    """Deep low-frequency semantics should gate shallow high-frequency detail."""
+    from models.dgcmfnet import FrequencyGuidance3d, _low_pass3d
+
+    guidance = FrequencyGuidance3d(semantic_ch=1, boundary_ch=1, frequency_kernel_size=3)
+    boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
+    semantic = torch.ones(1, 1, 1, 1, 1)
+
+    with torch.no_grad():
+        enhanced = guidance(boundary, semantic)
+
+    boundary_low = _low_pass3d(boundary, 3)
+    boundary_high = boundary - boundary_low
+    expected = boundary_low + boundary_high * 0.5
+
+    assert torch.allclose(enhanced, expected)
+
+
+def test_frequency_guidance_positive_gate_bias_preserves_more_boundary_high_frequency():
+    """A positive multiplicative gate bias should start closer to identity high-frequency transfer."""
+    from models.dgcmfnet import FrequencyGuidance3d, _low_pass3d
+
+    guidance = FrequencyGuidance3d(
+        semantic_ch=1,
+        boundary_ch=1,
+        frequency_kernel_size=3,
+        gate_init_bias=2.0,
+    )
+    boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
+    semantic = torch.ones(1, 1, 1, 1, 1)
+
+    with torch.no_grad():
+        enhanced = guidance(boundary, semantic)
+
+    boundary_low = _low_pass3d(boundary, 3)
+    boundary_high = boundary - boundary_low
+    expected = boundary_low + boundary_high * torch.sigmoid(torch.tensor(2.0))
+
+    assert torch.allclose(enhanced, expected)
+
+
+def test_frequency_guidance_residual_gate_starts_as_identity():
+    """Residual frequency guidance should start as an identity mapping with zero gate init."""
+    from models.dgcmfnet import FrequencyGuidance3d
+
+    guidance = FrequencyGuidance3d(
+        semantic_ch=1,
+        boundary_ch=1,
+        frequency_kernel_size=3,
+        gate_mode="residual",
+    )
+    boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
+    semantic = torch.ones(1, 1, 1, 1, 1)
+
+    with torch.no_grad():
+        enhanced = guidance(boundary, semantic)
+
+    assert torch.allclose(enhanced, boundary)
+
+
+def test_shared_decoder_frequency_guidance_defaults_to_residual_identity():
+    """FDFM should default to residual identity initialization instead of attenuating high-frequency detail."""
+    from models.dgcmfnet import SharedDecoder
 
     decoder = SharedDecoder(base_ch=2, out_ch=4, decoder_type="frequency_guided")
 
+    assert len(decoder.frequency_guidance) > 0
+    for guidance in decoder.frequency_guidance.values():
+        assert guidance.gate_mode == "residual"
+        assert torch.allclose(guidance.semantic_gate.bias, torch.zeros_like(guidance.semantic_gate.bias))
+
+
+def test_frequency_guided_decoder_uses_six_decoder_side_features_by_default():
+    """Default FDFM treats the bottleneck as F1 and refines decoder outputs F4-F6."""
+    decoder, calls, logits = _run_recording_decoder()
+
+    assert decoder.frequency_stage_mapping == ((0, 3), (1, 4), (2, 5))
+    assert decoder.frequency_position == "decoder_feature"
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert calls == [
+        [((1, 8, 8, 8, 8), (1, 64, 1, 1, 1))],
+        [((1, 4, 16, 16, 16), (1, 32, 2, 2, 2))],
+        [((1, 2, 32, 32, 32), (1, 16, 4, 4, 4))],
+    ]
+
+
+def test_frequency_guided_decoder_uses_cross_layer_mapping():
+    """Frequency-guided decoder should map deep semantic states to shallow skips."""
+    from models.dgcmfnet import Up3d
+
+    decoder, calls, logits = _run_recording_decoder("pre_concat_skip")
+
     assert len(decoder.ups) == 5
-    assert all(isinstance(up, FrequencyGuidedUp3d) for up in decoder.ups)
+    assert all(isinstance(up, Up3d) for up in decoder.ups)
+    assert decoder.frequency_stage_mapping == ((0, 2), (1, 3), (2, 4))
+    assert decoder.frequency_position == "pre_concat_skip"
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert calls == [
+        [((1, 8, 8, 8, 8), (1, 64, 1, 1, 1))],
+        [((1, 4, 16, 16, 16), (1, 32, 2, 2, 2))],
+        [((1, 2, 32, 32, 32), (1, 16, 4, 4, 4))],
+    ]
+
+
+def test_frequency_guided_decoder_can_run_after_concat_before_conv():
+    """Frequency guidance can refine concat features before decoder convolution."""
+    decoder, calls, logits = _run_recording_decoder("post_concat_pre_conv")
+
+    assert decoder.frequency_position == "post_concat_pre_conv"
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert calls == [
+        [((1, 16, 8, 8, 8), (1, 64, 1, 1, 1))],
+        [((1, 8, 16, 16, 16), (1, 32, 2, 2, 2))],
+        [((1, 4, 32, 32, 32), (1, 16, 4, 4, 4))],
+    ]
+
+
+def test_frequency_guided_decoder_can_run_after_decoder_conv():
+    """Frequency guidance can refine each selected decoder block output."""
+    decoder, calls, logits = _run_recording_decoder("post_conv")
+
+    assert decoder.frequency_position == "post_conv"
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert calls == [
+        [((1, 8, 8, 8, 8), (1, 64, 1, 1, 1))],
+        [((1, 4, 16, 16, 16), (1, 32, 2, 2, 2))],
+        [((1, 2, 32, 32, 32), (1, 16, 4, 4, 4))],
+    ]
+
+
+class _RecordingGuidance(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def forward(self, boundary: torch.Tensor, semantic: torch.Tensor) -> torch.Tensor:
+        self.calls.append((tuple(boundary.shape), tuple(semantic.shape)))
+        return boundary
+
+
+def _run_recording_decoder(
+    frequency_position=None,
+) -> tuple[
+    torch.nn.Module,
+    list[list[tuple[tuple[int, ...], tuple[int, ...]]]],
+    torch.Tensor,
+]:
+    from models.dgcmfnet import SharedDecoder
+
+    decoder_kwargs = {
+        "base_ch": 2,
+        "out_ch": 4,
+        "decoder_type": "frequency_guided",
+    }
+    if frequency_position is not None:
+        decoder_kwargs["frequency_position"] = frequency_position
+    decoder = SharedDecoder(**decoder_kwargs)
+    recorders = []
+    for key in ("0", "1", "2"):
+        recorder = _RecordingGuidance()
+        decoder.frequency_guidance[key] = recorder
+        recorders.append(recorder)
 
     x = torch.randn(1, 64, 1, 1, 1)
     skips = [
@@ -460,7 +1480,7 @@ def test_frequency_guided_decoder_preserves_output_shape():
     with torch.no_grad():
         logits = decoder(x, skips)
 
-    assert logits.shape == (1, 4, 32, 32, 32)
+    return decoder, [recorder.calls for recorder in recorders], logits
 
 
 def test_brats_region_dice_uses_wt_tc_et_regions():
@@ -801,6 +1821,41 @@ def test_full_volume_region_metrics_report_dice_and_hd95():
     assert metrics["et_hd95"] == 0.0
 
 
+def test_full_volume_metrics_ignore_small_empty_et_prediction_by_default():
+    """Small ET false positives on GT-empty ET cases should not trigger ET empty-mask penalty."""
+    import numpy as np
+
+    from scripts.validate_full_volume import compute_region_metrics
+
+    target = np.zeros((8, 8, 8), dtype=np.int64)
+    pred = np.zeros((8, 8, 8), dtype=np.int64)
+    target[2:5, 2:5, 2:5] = 1
+    pred[2:5, 2:5, 2:5] = 1
+    pred[0, 0, 0] = 3
+    pred[0, 0, 1] = 3
+
+    metrics = compute_region_metrics(pred, target)
+
+    assert metrics["et_dice"] == 1.0
+    assert metrics["et_hd95"] == 0.0
+
+
+def test_full_volume_metrics_penalize_large_empty_et_prediction_with_brats_diagonal():
+    """Large ET false positives on GT-empty ET cases should use the configured empty HD95 penalty."""
+    import numpy as np
+
+    from scripts.validate_full_volume import BRATS_EMPTY_HD95_PENALTY, compute_region_metrics
+
+    target = np.zeros((8, 8, 8), dtype=np.int64)
+    pred = np.zeros((8, 8, 8), dtype=np.int64)
+    pred.ravel()[:51] = 3
+
+    metrics = compute_region_metrics(pred, target)
+
+    assert metrics["et_dice"] == 0.0
+    assert abs(metrics["et_hd95"] - BRATS_EMPTY_HD95_PENALTY) < 1e-6
+
+
 def test_full_volume_sliding_window_predict_stitches_complete_volume():
     """Sliding-window inference should return one label for every input voxel."""
     import torch
@@ -928,9 +1983,12 @@ def test_mc_dropout_predict_returns_mean_probs_and_uncertainty():
 
     assert result.pred.shape == (4, 4, 4)
     assert result.mean_probs.shape == (2, 4, 4, 4)
-    assert result.predictive_entropy.shape == (4, 4, 4)
-    assert result.probability_variance.shape == (4, 4, 4)
-    assert float(result.probability_variance.mean()) > 0.20
+    assert result.aleatoric_uncertainty.shape == (4, 4, 4)
+    assert result.epistemic_uncertainty.shape == (4, 4, 4)
+    assert float(result.epistemic_uncertainty.mean()) > 0.20
+    assert float(result.aleatoric_uncertainty.mean()) < 0.01
+    assert result.predictive_entropy is result.aleatoric_uncertainty
+    assert result.probability_variance is result.epistemic_uncertainty
 
 
 def test_summarize_mc_sample_metrics_reports_mean_and_std():
@@ -948,3 +2006,21 @@ def test_summarize_mc_sample_metrics_reports_mean_and_std():
     assert summary["sample_mean_dice_std"] == 0.25
     assert summary["sample_wt_dice_mean"] == 0.5
     assert summary["sample_tc_dice_std"] == 0.25
+
+
+def test_summarize_uncertainty_reports_paper_aligned_names():
+    """MC uncertainty summaries should expose U_ale and U_epi names."""
+    from scripts.validate_full_volume import MCDropoutPrediction, summarize_uncertainty
+
+    result = MCDropoutPrediction(
+        pred=torch.zeros(1, 1, 1, dtype=torch.long),
+        mean_probs=torch.full((2, 1, 1, 1), 0.5),
+        epistemic_uncertainty=torch.full((1, 1, 1), 0.25),
+        aleatoric_uncertainty=torch.full((1, 1, 1), 0.01),
+        sample_count=2,
+    )
+
+    summary = summarize_uncertainty(result)
+
+    assert abs(summary["aleatoric_uncertainty_mean"] - 0.01) < 1e-8
+    assert abs(summary["epistemic_uncertainty_mean"] - 0.25) < 1e-8

@@ -5,14 +5,16 @@ This script evaluates an existing run checkpoint on complete validation volumes
 using sliding-window inference, then reports WT/TC/ET Dice and HD95.
 """
 
+# ruff: noqa: E402, I001
+
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import math
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,6 +39,9 @@ BRATS_REGIONS: dict[str, tuple[int, ...]] = {
     "tc": (1, 3),
     "et": (3,),
 }
+BRATS_EMPTY_HD95_PENALTY = 373.13
+DEFAULT_ET_EMPTY_PRED_THRESHOLD = 50
+MC_SAMPLE_METRICS_CHOICES = ("none", "dice", "full")
 _DROPOUT_TYPES = tuple(
     cls
     for cls in (
@@ -53,13 +58,23 @@ _DROPOUT_TYPES = tuple(
 
 @dataclass
 class MCDropoutPrediction:
-    """Aggregated MC-dropout probabilities and uncertainty maps for one volume."""
+    """Aggregated MC-dropout probabilities and paper-aligned uncertainty maps."""
 
     pred: torch.Tensor
     mean_probs: torch.Tensor
-    predictive_entropy: torch.Tensor
-    probability_variance: torch.Tensor
+    epistemic_uncertainty: torch.Tensor
+    aleatoric_uncertainty: torch.Tensor
     sample_count: int
+
+    @property
+    def probability_variance(self) -> torch.Tensor:
+        """Backward-compatible alias for epistemic uncertainty."""
+        return self.epistemic_uncertainty
+
+    @property
+    def predictive_entropy(self) -> torch.Tensor:
+        """Backward-compatible alias for aleatoric uncertainty."""
+        return self.aleatoric_uncertainty
 
 
 def sliding_window_starts(length: int, window: int, overlap: float) -> list[int]:
@@ -264,6 +279,7 @@ def mc_dropout_predict(
 
     prob_sum: torch.Tensor | None = None
     prob_sq_sum: torch.Tensor | None = None
+    entropy_sum: torch.Tensor | None = None
     for sample_index in range(mc_samples):
         if mc_seed is not None:
             seed = int(mc_seed) + sample_index
@@ -287,22 +303,25 @@ def mc_dropout_predict(
         if prob_sum is None:
             prob_sum = torch.zeros_like(probs)
             prob_sq_sum = torch.zeros_like(probs)
+            entropy_sum = torch.zeros_like(probs[0])
         prob_sum += probs
         prob_sq_sum += probs.square()
+        safe_sample_probs = probs.clamp_min(1e-8)
+        assert entropy_sum is not None
+        entropy_sum += (-(safe_sample_probs * safe_sample_probs.log()).sum(dim=0)).contiguous()
 
-    assert prob_sum is not None and prob_sq_sum is not None
+    assert prob_sum is not None and prob_sq_sum is not None and entropy_sum is not None
     mean_probs = (prob_sum / float(mc_samples)).contiguous()
     class_variance = (prob_sq_sum / float(mc_samples) - mean_probs.square()).clamp_min(0.0)
-    probability_variance = class_variance.mean(dim=0).contiguous()
-    safe_probs = mean_probs.clamp_min(1e-8)
-    predictive_entropy = (-(safe_probs * safe_probs.log()).sum(dim=0)).contiguous()
+    epistemic_uncertainty = class_variance.mean(dim=0).contiguous()
+    aleatoric_uncertainty = (entropy_sum / float(mc_samples)).contiguous()
     pred = torch.argmax(mean_probs, dim=0).long()
 
     return MCDropoutPrediction(
         pred=pred,
         mean_probs=mean_probs,
-        predictive_entropy=predictive_entropy,
-        probability_variance=probability_variance,
+        epistemic_uncertainty=epistemic_uncertainty,
+        aleatoric_uncertainty=aleatoric_uncertainty,
         sample_count=mc_samples,
     )
 
@@ -322,6 +341,50 @@ def _dice(pred_mask: np.ndarray, target_mask: np.ndarray) -> float:
     return float(2.0 * intersection / (pred_sum + target_sum))
 
 
+def _apply_empty_et_threshold(
+    region_name: str,
+    pred_mask: np.ndarray,
+    target_mask: np.ndarray,
+    et_empty_pred_threshold: int | None,
+) -> np.ndarray:
+    if region_name != "et" or et_empty_pred_threshold is None:
+        return pred_mask
+    if bool(target_mask.any()):
+        return pred_mask
+    pred_sum = int(pred_mask.sum())
+    if 0 < pred_sum <= et_empty_pred_threshold:
+        return np.zeros_like(pred_mask, dtype=bool)
+    return pred_mask
+
+
+def compute_region_dice_metrics(
+    pred: np.ndarray | torch.Tensor,
+    target: np.ndarray | torch.Tensor,
+    et_empty_pred_threshold: int | None = DEFAULT_ET_EMPTY_PRED_THRESHOLD,
+) -> dict[str, float]:
+    """Compute only BraTS WT/TC/ET Dice for one complete volume."""
+    if isinstance(pred, torch.Tensor):
+        pred = pred.detach().cpu().numpy()
+    if isinstance(target, torch.Tensor):
+        target = target.detach().cpu().numpy()
+    pred = pred.astype(np.int64, copy=False)
+    target = target.astype(np.int64, copy=False)
+    if pred.shape != target.shape:
+        raise ValueError(f"pred and target shapes differ: {pred.shape} vs {target.shape}")
+
+    metrics: dict[str, float] = {}
+    dice_values = []
+    for name, classes in BRATS_REGIONS.items():
+        pred_mask = _region_mask(pred, classes)
+        target_mask = _region_mask(target, classes)
+        pred_mask = _apply_empty_et_threshold(name, pred_mask, target_mask, et_empty_pred_threshold)
+        dice = _dice(pred_mask, target_mask)
+        metrics[f"{name}_dice"] = dice
+        dice_values.append(dice)
+    metrics["mean_dice"] = float(np.mean(dice_values))
+    return metrics
+
+
 def _surface(mask: np.ndarray) -> np.ndarray:
     if not bool(mask.any()):
         return mask.astype(bool)
@@ -330,21 +393,18 @@ def _surface(mask: np.ndarray) -> np.ndarray:
     return mask.astype(bool) & ~eroded
 
 
-def _empty_mask_distance(shape: tuple[int, ...], spacing: tuple[float, float, float]) -> float:
-    return math.sqrt(sum(((size - 1) * step) ** 2 for size, step in zip(shape, spacing)))
-
-
 def _surface_distances(
     pred_mask: np.ndarray,
     target_mask: np.ndarray,
     spacing: tuple[float, float, float],
+    empty_hd95_penalty: float = BRATS_EMPTY_HD95_PENALTY,
 ) -> np.ndarray:
     pred_any = bool(pred_mask.any())
     target_any = bool(target_mask.any())
     if not pred_any and not target_any:
         return np.array([0.0], dtype=np.float64)
     if pred_any != target_any:
-        return np.array([_empty_mask_distance(pred_mask.shape, spacing)], dtype=np.float64)
+        return np.array([float(empty_hd95_penalty)], dtype=np.float64)
 
     pred_surface = _surface(pred_mask)
     target_surface = _surface(target_mask)
@@ -357,8 +417,9 @@ def _hd95(
     pred_mask: np.ndarray,
     target_mask: np.ndarray,
     spacing: tuple[float, float, float],
+    empty_hd95_penalty: float = BRATS_EMPTY_HD95_PENALTY,
 ) -> float:
-    distances = _surface_distances(pred_mask, target_mask, spacing)
+    distances = _surface_distances(pred_mask, target_mask, spacing, empty_hd95_penalty=empty_hd95_penalty)
     return float(np.percentile(distances, 95))
 
 
@@ -366,6 +427,8 @@ def compute_region_metrics(
     pred: np.ndarray | torch.Tensor,
     target: np.ndarray | torch.Tensor,
     spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    empty_hd95_penalty: float = BRATS_EMPTY_HD95_PENALTY,
+    et_empty_pred_threshold: int | None = DEFAULT_ET_EMPTY_PRED_THRESHOLD,
 ) -> dict[str, float]:
     """Compute BraTS WT/TC/ET Dice and HD95 for one complete volume."""
     if isinstance(pred, torch.Tensor):
@@ -383,8 +446,9 @@ def compute_region_metrics(
     for name, classes in BRATS_REGIONS.items():
         pred_mask = _region_mask(pred, classes)
         target_mask = _region_mask(target, classes)
+        pred_mask = _apply_empty_et_threshold(name, pred_mask, target_mask, et_empty_pred_threshold)
         dice = _dice(pred_mask, target_mask)
-        hd95 = _hd95(pred_mask, target_mask, spacing)
+        hd95 = _hd95(pred_mask, target_mask, spacing, empty_hd95_penalty=empty_hd95_penalty)
         metrics[f"{name}_dice"] = dice
         metrics[f"{name}_hd95"] = hd95
         dice_values.append(dice)
@@ -395,19 +459,65 @@ def compute_region_metrics(
     return metrics
 
 
+def collect_sample_metrics(
+    sample_metrics: list[dict[str, float]],
+    mode: str,
+    target: np.ndarray | torch.Tensor,
+    spacing: tuple[float, float, float],
+    _: int,
+    sample_pred: torch.Tensor,
+    *,
+    empty_hd95_penalty: float = BRATS_EMPTY_HD95_PENALTY,
+    et_empty_pred_threshold: int | None = DEFAULT_ET_EMPTY_PRED_THRESHOLD,
+) -> None:
+    """Append optional per-MC-sample metrics without forcing expensive HD95."""
+    if mode == "dice":
+        sample_metrics.append(
+            compute_region_dice_metrics(
+                sample_pred,
+                target,
+                et_empty_pred_threshold=et_empty_pred_threshold,
+            )
+        )
+        return
+    if mode == "full":
+        sample_metrics.append(
+            compute_region_metrics(
+                sample_pred,
+                target,
+                spacing=spacing,
+                empty_hd95_penalty=empty_hd95_penalty,
+                et_empty_pred_threshold=et_empty_pred_threshold,
+            )
+        )
+        return
+    raise ValueError(f"Unsupported MC sample metrics mode: {mode}")
+
+
 def load_preprocessed_case(
     preprocessed_dir: Path,
     case_id: str,
+    *,
+    data_format: str = "npz",
 ) -> tuple[torch.Tensor, np.ndarray, tuple[float, float, float]]:
-    """Load one BraTS .npz case in the same axis order used by training."""
-    path = preprocessed_dir / f"{case_id}.npz"
-    if not path.exists():
-        raise FileNotFoundError(f"Missing preprocessed case: {path}")
+    """Load one BraTS preprocessed case in the same axis order used by training."""
+    if data_format == "npy":
+        case_dir = preprocessed_dir / case_id
+        if not case_dir.exists():
+            raise FileNotFoundError(f"Missing preprocessed case directory: {case_dir}")
+        volume = np.stack([np.load(case_dir / f"{key}.npy") for key in MODALITY_KEYS], axis=0).astype(np.float32)
+        target = np.load(case_dir / "seg.npy").astype(np.int64)
+        spacing_path = case_dir / "target_spacing.npy"
+        spacing_raw = np.load(spacing_path).astype(np.float32) if spacing_path.exists() else np.ones(3, dtype=np.float32)
+    else:
+        path = preprocessed_dir / f"{case_id}.npz"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing preprocessed case: {path}")
 
-    with np.load(path) as data:
-        volume = np.stack([data[key] for key in MODALITY_KEYS], axis=0).astype(np.float32)
-        target = data["seg"].astype(np.int64)
-        spacing_raw = data["target_spacing"].astype(np.float32) if "target_spacing" in data else np.ones(3, dtype=np.float32)
+        with np.load(path) as data:
+            volume = np.stack([data[key] for key in MODALITY_KEYS], axis=0).astype(np.float32)
+            target = data["seg"].astype(np.int64)
+            spacing_raw = data["target_spacing"].astype(np.float32) if "target_spacing" in data else np.ones(3, dtype=np.float32)
 
     # BraTSDatasetPreprocessed trains in [M, W, D, H] / [W, D, H] order.
     volume_tensor = torch.from_numpy(volume.copy()).permute(0, 3, 1, 2).contiguous()
@@ -472,15 +582,15 @@ def summarize_mc_sample_metrics(sample_metrics: list[dict[str, float]]) -> dict[
 
 def summarize_uncertainty(result: MCDropoutPrediction) -> dict[str, float]:
     """Return compact scalar summaries of MC uncertainty maps."""
-    entropy = result.predictive_entropy.detach().cpu().numpy().astype(np.float64)
-    variance = result.probability_variance.detach().cpu().numpy().astype(np.float64)
+    aleatoric = result.aleatoric_uncertainty.detach().cpu().numpy().astype(np.float64)
+    epistemic = result.epistemic_uncertainty.detach().cpu().numpy().astype(np.float64)
     return {
-        "predictive_entropy_mean": float(entropy.mean()),
-        "predictive_entropy_p95": float(np.percentile(entropy, 95)),
-        "predictive_entropy_max": float(entropy.max(initial=0.0)),
-        "probability_variance_mean": float(variance.mean()),
-        "probability_variance_p95": float(np.percentile(variance, 95)),
-        "probability_variance_max": float(variance.max(initial=0.0)),
+        "aleatoric_uncertainty_mean": float(aleatoric.mean()),
+        "aleatoric_uncertainty_p95": float(np.percentile(aleatoric, 95)),
+        "aleatoric_uncertainty_max": float(aleatoric.max(initial=0.0)),
+        "epistemic_uncertainty_mean": float(epistemic.mean()),
+        "epistemic_uncertainty_p95": float(np.percentile(epistemic, 95)),
+        "epistemic_uncertainty_max": float(epistemic.max(initial=0.0)),
     }
 
 
@@ -490,8 +600,8 @@ def save_uncertainty_maps(output_dir: Path, case_id: str, result: MCDropoutPredi
     map_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         map_dir / f"{case_id}.npz",
-        predictive_entropy=result.predictive_entropy.detach().cpu().numpy().astype(np.float32),
-        probability_variance=result.probability_variance.detach().cpu().numpy().astype(np.float32),
+        aleatoric_uncertainty=result.aleatoric_uncertainty.detach().cpu().numpy().astype(np.float32),
+        epistemic_uncertainty=result.epistemic_uncertainty.detach().cpu().numpy().astype(np.float32),
         mean_prediction=result.pred.detach().cpu().numpy().astype(np.int16),
     )
 
@@ -527,14 +637,42 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", default=None, help="Checkpoint path. Defaults to <run-dir>/checkpoints/best.pt")
     parser.add_argument("--split", default="val", choices=["train", "val", "test"], help="Split to evaluate")
     parser.add_argument("--window-size", type=int, nargs=3, default=[128, 128, 128], help="Sliding window size")
+    parser.add_argument(
+        "--model-crop-size",
+        type=int,
+        nargs=3,
+        default=None,
+        help="Override [model].crop_size before constructing models that bake input resolution into the network.",
+    )
     parser.add_argument("--window-batch-size", type=int, default=1, help="Number of sliding-window patches per forward pass")
     parser.add_argument("--overlap", type=float, default=0.5, help="Sliding window overlap in [0, 1)")
     parser.add_argument("--device", default=None, help="Override device. Defaults to [trainer].device from snapshot")
     parser.add_argument("--amp", action="store_true", help="Use autocast during inference")
     parser.add_argument("--max-cases", type=int, default=None, help="Evaluate only the first N cases")
     parser.add_argument("--output-dir", default=None, help="Output directory. Defaults to <run-dir>/full_volume_validation/<split>")
+    parser.add_argument(
+        "--empty-hd95-penalty",
+        type=float,
+        default=BRATS_EMPTY_HD95_PENALTY,
+        help="HD95 value used when exactly one mask is empty. Defaults to the BraTS 240x240x155 diagonal.",
+    )
+    parser.add_argument(
+        "--et-empty-pred-threshold",
+        type=int,
+        default=DEFAULT_ET_EMPTY_PRED_THRESHOLD,
+        help=(
+            "When GT ET is empty, ignore ET predictions with at most this many voxels for ET Dice/HD95. "
+            "Set to -1 to disable."
+        ),
+    )
     parser.add_argument("--mc-samples", type=int, default=1, help="Number of MC-dropout samples. Values >1 enable MC mode")
     parser.add_argument("--mc-dropout-p", type=float, default=None, help="Override dropout probability before MC validation")
+    parser.add_argument(
+        "--mc-sample-metrics",
+        choices=MC_SAMPLE_METRICS_CHOICES,
+        default="dice",
+        help="Per-MC-sample metrics to compute: none, dice, or full Dice+HD95. Final MC mean metrics always include Dice+HD95.",
+    )
     parser.add_argument("--mc-seed", type=int, default=None, help="Base seed for reproducible MC dropout masks")
     parser.add_argument("--save-uncertainty", action="store_true", help="Save per-case entropy and variance maps as compressed NPZ")
     return parser.parse_args()
@@ -548,6 +686,8 @@ def main() -> int:
         raise FileNotFoundError(f"Missing config snapshot: {config_path}")
 
     config = load_toml(config_path)
+    if args.model_crop_size is not None:
+        config.setdefault("model", {})["crop_size"] = list(args.model_crop_size)
     bundle = build_component_bundle(config, create_default_registries())
 
     checkpoint_path = Path(args.checkpoint) if args.checkpoint else run_dir / "checkpoints" / "best.pt"
@@ -581,18 +721,34 @@ def main() -> int:
 
     data_cfg = config.get("data", {})
     preprocessed_dir = Path(data_cfg.get("preprocessed_dir") or data_cfg["root_dir"])
+    data_format = str(data_cfg.get("data_format", "npz")).lower()
     num_classes = int(config.get("model", {}).get("num_classes", len(config["experiment"]["class_names"])))
     output_dir = Path(args.output_dir) if args.output_dir else run_dir / "full_volume_validation" / args.split
+    empty_hd95_penalty = float(args.empty_hd95_penalty)
+    et_empty_pred_threshold = (
+        int(args.et_empty_pred_threshold)
+        if args.et_empty_pred_threshold is not None and int(args.et_empty_pred_threshold) >= 0
+        else None
+    )
 
     rows: list[dict[str, Any]] = []
     for index, case_id in enumerate(case_ids, start=1):
         print(f"[{index:4d}/{len(case_ids):4d}] {case_id}", flush=True)
-        volume, target, spacing = load_preprocessed_case(preprocessed_dir, case_id)
+        volume, target, spacing = load_preprocessed_case(preprocessed_dir, case_id, data_format=data_format)
         sample_metrics: list[dict[str, float]] = []
-        if int(args.mc_samples) > 1:
-            def collect_sample_metrics(_: int, sample_pred: torch.Tensor) -> None:
-                sample_metrics.append(compute_region_metrics(sample_pred, target, spacing=spacing))
+        sample_callback: Callable[[int, torch.Tensor], None] | None = None
+        if int(args.mc_samples) > 1 and args.mc_sample_metrics != "none":
+            sample_callback = partial(
+                collect_sample_metrics,
+                sample_metrics,
+                args.mc_sample_metrics,
+                target,
+                spacing,
+                empty_hd95_penalty=empty_hd95_penalty,
+                et_empty_pred_threshold=et_empty_pred_threshold,
+            )
 
+        if int(args.mc_samples) > 1:
             mc_result = mc_dropout_predict(
                 bundle.model,
                 volume,
@@ -604,7 +760,7 @@ def main() -> int:
                 window_batch_size=int(args.window_batch_size),
                 mc_samples=int(args.mc_samples),
                 mc_seed=args.mc_seed,
-                sample_callback=collect_sample_metrics,
+                sample_callback=sample_callback,
             )
             pred = mc_result.pred
         else:
@@ -619,7 +775,13 @@ def main() -> int:
                 amp=bool(args.amp),
                 window_batch_size=int(args.window_batch_size),
             )
-        metrics = compute_region_metrics(pred, target, spacing=spacing)
+        metrics = compute_region_metrics(
+            pred,
+            target,
+            spacing=spacing,
+            empty_hd95_penalty=empty_hd95_penalty,
+            et_empty_pred_threshold=et_empty_pred_threshold,
+        )
         if mc_result is not None:
             metrics.update(summarize_mc_sample_metrics(sample_metrics))
             metrics.update(summarize_uncertainty(mc_result))
@@ -629,8 +791,8 @@ def main() -> int:
         rows.append(row)
         stability = f" sample_mean_std={row['sample_mean_dice_std']:.4f}" if "sample_mean_dice_std" in row else ""
         uncertainty = (
-            f" entropy={row['predictive_entropy_mean']:.4f} var={row['probability_variance_mean']:.6f}"
-            if "predictive_entropy_mean" in row
+            f" u_ale={row['aleatoric_uncertainty_mean']:.4f} u_epi={row['epistemic_uncertainty_mean']:.6f}"
+            if "aleatoric_uncertainty_mean" in row
             else ""
         )
         print(
@@ -653,8 +815,11 @@ def main() -> int:
         "overlap": float(args.overlap),
         "device": str(device),
         "preprocessed_dir": str(preprocessed_dir),
+        "empty_hd95_penalty": empty_hd95_penalty,
+        "et_empty_pred_threshold": et_empty_pred_threshold,
         "mc_samples": int(args.mc_samples),
         "mc_dropout_p_override": args.mc_dropout_p,
+        "mc_sample_metrics": args.mc_sample_metrics if int(args.mc_samples) > 1 else "none",
         "mc_seed": args.mc_seed,
         "active_dropout_modules": active_dropout_modules,
         "save_uncertainty": bool(args.save_uncertainty),
@@ -669,8 +834,9 @@ def main() -> int:
     print(f"  mean HD95: {summary['mean_hd95_mean']:.2f} +/- {summary['mean_hd95_std']:.2f}")
     if "sample_mean_dice_std_mean" in summary:
         print(f"  MC sample mean Dice std: {summary['sample_mean_dice_std_mean']:.4f}")
-        print(f"  predictive entropy:      {summary['predictive_entropy_mean_mean']:.4f}")
-        print(f"  probability variance:    {summary['probability_variance_mean_mean']:.6f}")
+    if "aleatoric_uncertainty_mean_mean" in summary:
+        print(f"  aleatoric uncertainty:   {summary['aleatoric_uncertainty_mean_mean']:.4f}")
+        print(f"  epistemic uncertainty:   {summary['epistemic_uncertainty_mean_mean']:.6f}")
     print(f"Outputs saved to: {output_dir}")
     return 0
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,15 +11,13 @@ from typing import Any
 import tomli as tomllib
 
 from framework.contracts.data import DataAdapter
-from framework.contracts.metric import Metric
 from framework.contracts.model import ModelAdapter
 from framework.contracts.task import Task
+from framework.core.distributed import DistributedContext, broadcast_object
 from framework.metrics.collection import (
     MetricCollection,
-    SplitMetricCollections,
     build_split_metric_collections,
 )
-from framework.core.distributed import DistributedContext
 
 from .defaults import RegistryBundle, create_default_registries
 
@@ -65,6 +64,13 @@ def require_list(config: dict[str, Any], key: str, context: str) -> list[Any]:
     return value
 
 
+def optional_int(value: Any) -> int | None:
+    """Parse an optional integer config value."""
+    if value is None:
+        return None
+    return int(value)
+
+
 @dataclass(frozen=True)
 class ComponentBundle:
     """Fully assembled experiment components."""
@@ -94,7 +100,7 @@ def build_component_bundle(
     class_names = require_list(exp_section, "class_names", "[experiment]")
     num_classes = len(class_names)
     threshold = float(exp_section.get("threshold", 0.5))
-    seed = int(exp_section.get("seed", 42))
+    seed = optional_int(exp_section.get("seed"))
 
     # --- Data adapter ---
     data_section = config.get("data", {})
@@ -111,7 +117,8 @@ def build_component_bundle(
         "prefetch_factor",
     }
     data_kwargs = {k: v for k, v in data_section.items() if k not in _dl_keys}
-    data_kwargs.setdefault("seed", seed)
+    data_seed = int(data_section.get("seed", seed if seed is not None else 42))
+    data_kwargs.setdefault("seed", data_seed)
     data_adapter = registries.data_adapters.create(data_adapter_name, **data_kwargs)
     data_adapter.prepare()
 
@@ -137,15 +144,26 @@ def build_component_bundle(
     if distributed_context is not None and distributed_context.enabled:
         from torch.utils.data.distributed import DistributedSampler
 
+        sampler_seed = seed
+        if sampler_seed is None:
+            sampler_seed = random.randrange(2**32) if distributed_context.is_main_process else None
+            sampler_seed = broadcast_object(sampler_seed, distributed_context)
+
         train_sampler = DistributedSampler(
             train_ds,
             num_replicas=distributed_context.world_size,
             rank=distributed_context.rank,
             shuffle=True,
-            seed=seed,
+            seed=int(sampler_seed),
         )
 
-    train_loader = DataLoader(train_ds, shuffle=train_sampler is None, sampler=train_sampler, **loader_kwargs)
+    train_loader = DataLoader(
+        train_ds,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        drop_last=drop_last,
+        **loader_kwargs,
+    )
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
     test_loader = DataLoader(test_ds, shuffle=False, **loader_kwargs)
 

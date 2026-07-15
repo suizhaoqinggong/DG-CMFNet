@@ -24,7 +24,7 @@ def resolve_device(device_spec: Optional[str]) -> torch.device:
     else:
         device = torch.device(device_spec)
 
-    if device.type == "cuda":
+    if device.type == "cuda" and not torch.backends.cudnn.deterministic:
         torch.backends.cudnn.benchmark = True
     return device
 

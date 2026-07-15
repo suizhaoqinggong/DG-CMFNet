@@ -3,6 +3,12 @@ __pycache__/
 *.pyo
 .pytest_cache/
 runs/
+data/
+tb_*/
+slicer_exports/
+slicer_samples_*/
+tensorboard*.log
+*.orig
 *.egg-info/
 dist/
 build/

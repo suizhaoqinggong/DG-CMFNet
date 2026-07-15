@@ -25,6 +25,29 @@ dev = [
     "mypy>=1.0",
     "ruff>=0.1.0",
 ]
+nnunet = [
+    "dynamic-network-architectures==0.3.1",
+]
+swinunetr = [
+    "monai>=1.3,<2",
+    "einops>=0.6",
+]
+umamba = [
+    "dynamic-network-architectures==0.3.1",
+    "causal-conv1d==1.4.0",
+    "mamba-ssm==2.2.4",
+]
+segmamba-v2 = [
+    "monai>=1.3,<2",
+    "einops>=0.6",
+    "causal-conv1d==1.4.0",
+    "mamba-ssm==2.2.4",
+]
+segmamba = [
+    "monai>=1.3,<2",
+    "causal-conv1d==1.4.0",
+    "mamba-ssm==2.2.4",
+]
 
 [project.scripts]
 framework = "framework.cli.main:main"
@@ -46,3 +69,15 @@ disallow_untyped_defs = false
 line-length = 120
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
+
+[tool.uv.extra-build-dependencies]
+causal-conv1d = ["torch"]
+mamba-ssm = ["torch"]
+
+[tool.uv.extra-build-variables]
+causal-conv1d = { CAUSAL_CONV1D_FORCE_BUILD = "TRUE", MAX_JOBS = "2" }
+mamba-ssm = { MAMBA_FORCE_BUILD = "TRUE", MAX_JOBS = "2" }
+
+[tool.uv.sources]
+causal-conv1d = { path = "../causal-conv1d-1.4-src" }
+mamba-ssm = { path = "../mamba-ssm-src" }

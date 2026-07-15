@@ -34,9 +34,9 @@ class Evaluator:
         """Evaluate on a data loader. Returns (avg_loss, metrics)."""
         self.model.eval()
         self.metrics.reset()
-        total_loss = 0.0
+        total_loss = torch.tensor(0.0, device=self.device)
         num_batches = 0
-        component_totals: dict[str, float] = {}
+        component_totals: dict[str, torch.Tensor] = {}
         component_counts: dict[str, int] = {}
 
         for batch in data_loader:
@@ -53,10 +53,10 @@ class Evaluator:
             targets = self.task.extract_targets(batch)
             self.metrics.update(preds, targets)
 
-            total_loss += loss.item()
+            total_loss += loss.detach()
             num_batches += 1
 
-        avg_loss = total_loss / max(num_batches, 1)
+        avg_loss = (total_loss / max(num_batches, 1)).item()
         metrics = self.metrics.compute()
         metrics["loss"] = avg_loss
         add_averaged_loss_components(metrics, component_totals, component_counts)

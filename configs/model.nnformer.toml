@@ -14,20 +14,4 @@ attn_drop_rate = 0.0
 drop_path_rate = 0.2
 
 [task]
-name = "segmentation"
 loss = "dc_and_ce"
-
-[optimizer]
-name = "sgd"
-lr = 0.01
-momentum = 0.99
-nesterov = true
-weight_decay = 3e-5
-
-[trainer]
-epochs = 1000
-patience = 1000
-grad_clip_norm = 12
-lr_scheduler = true
-lr_scheduler_type = "poly"
-lr_scheduler_power = 0.9
