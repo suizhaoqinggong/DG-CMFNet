@@ -104,9 +104,9 @@ RUNS = (
         LossSpec("nnformer_dc_ce", "dc_and_ce"),
     ),
     RunSpec(
-        "12_swinunetr_supervised_dc_ce",
-        Path("configs/model.swinunetr.toml"),
-        LossSpec("swinunetr_dc_ce", "dc_and_ce"),
+        "12_swinbts_original_dice_ce",
+        Path("configs/model.swinbts.toml"),
+        LossSpec("swinbts_dice_ce", "swinbts_dice_ce"),
     ),
 )
 

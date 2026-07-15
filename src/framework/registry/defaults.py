@@ -12,11 +12,12 @@ from .registry import Registry
 
 def register_builtin_data_adapters(registry: Registry[DataAdapter]) -> None:
     """Register built-in data adapters."""
-    from data_adapters.brats_adapter import BraTSDataAdapter
+    from data_adapters.brats_adapter import BraTS2DDataAdapter, BraTSDataAdapter
     from data_adapters.dummy_adapter import DummyDataAdapter
 
     registry.register("dummy", DummyDataAdapter)
     registry.register("brats", BraTSDataAdapter)
+    registry.register("brats_2d", BraTS2DDataAdapter)
 
 
 def register_builtin_tasks(registry: Registry[Task]) -> None:

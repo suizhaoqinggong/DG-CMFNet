@@ -251,6 +251,114 @@ class DenseUNet3D(UNet3D):
         super().__init__(*args, **kwargs)
 
 
+class PaperUNetConvBlock3D(nn.Module):
+    """The original U-Net convolutional block, lifted from 2D to 3D.
+
+    Every convolution uses ``padding=1`` so a 128^3 BraTS patch can be trained
+    end-to-end. Apart from this deliberate same-padding adaptation, the block
+    follows Ronneberger et al.: two 3x3 convolutions, each followed by ReLU,
+    without normalisation layers.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv3d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class PaperUNet3D(nn.Module):
+    """Paper-faithful U-Net architecture adapted only from 2D to 3D.
+
+    The architecture preserves the paper's five feature levels
+    (64, 128, 256, 512, 1024), four 2x down/up-sampling operations, two
+    convolutions per level, concatenative skip connections, and final 1x1
+    classifier. The sole structural departure is same padding on the 3x3x3
+    convolutions; the paper uses valid convolutions, which cannot operate on
+    the framework's fixed 128^3 crops without shrinking logits and targets.
+    """
+
+    encoder_channels = (64, 128, 256, 512, 1024)
+
+    def __init__(
+        self,
+        num_classes: int = 4,
+        num_modalities: int = 4,
+        bottleneck_dropout: float = 0.5,
+    ) -> None:
+        super().__init__()
+        if not 0.0 <= float(bottleneck_dropout) < 1.0:
+            raise ValueError(f"bottleneck_dropout must be in [0, 1), got {bottleneck_dropout}")
+
+        self.num_classes = int(num_classes)
+        self.num_modalities = int(num_modalities)
+        self.bottleneck_dropout_rate = float(bottleneck_dropout)
+
+        self.encoder_blocks = nn.ModuleList()
+        in_channels = self.num_modalities
+        for out_channels in self.encoder_channels:
+            self.encoder_blocks.append(PaperUNetConvBlock3D(in_channels, out_channels))
+            in_channels = out_channels
+        self.pools = nn.ModuleList([nn.MaxPool3d(kernel_size=2, stride=2) for _ in range(4)])
+        self.bottleneck_dropout = (
+            nn.Dropout3d(p=self.bottleneck_dropout_rate)
+            if self.bottleneck_dropout_rate > 0.0
+            else nn.Identity()
+        )
+
+        self.upconvs = nn.ModuleList()
+        self.decoder_blocks = nn.ModuleList()
+        for deep_channels, skip_channels in zip(
+            reversed(self.encoder_channels[1:]),
+            reversed(self.encoder_channels[:-1]),
+        ):
+            self.upconvs.append(
+                nn.ConvTranspose3d(deep_channels, skip_channels, kernel_size=2, stride=2)
+            )
+            self.decoder_blocks.append(PaperUNetConvBlock3D(skip_channels * 2, skip_channels))
+
+        self.out_conv = nn.Conv3d(self.encoder_channels[0], self.num_classes, kernel_size=1)
+
+    def forward(self, batch: Batch) -> ModelOutput:
+        x = batch["signal"]
+        if x.dim() != 5:
+            raise ValueError(f"PaperUNet3D expects [B, C, D, H, W], got {tuple(x.shape)}")
+        if x.shape[1] != self.num_modalities:
+            raise ValueError(f"Expected {self.num_modalities} modalities, got {x.shape[1]}")
+        if any(int(size) % 16 != 0 for size in x.shape[2:]):
+            raise ValueError(
+                "PaperUNet3D requires each spatial dimension to be divisible by 16 "
+                f"for its four 2x pooling stages, got {tuple(x.shape[2:])}"
+            )
+
+        skips: list[torch.Tensor] = []
+        for index, block in enumerate(self.encoder_blocks):
+            x = block(x)
+            if index < len(self.pools):
+                skips.append(x)
+                x = self.pools[index](x)
+
+        x = self.bottleneck_dropout(x)
+        for upconv, block, skip in zip(self.upconvs, self.decoder_blocks, reversed(skips)):
+            x = upconv(x)
+            # With same padding and a 16-divisible crop, the paper's crop step
+            # becomes an exact shape match.
+            if x.shape[2:] != skip.shape[2:]:
+                raise RuntimeError(
+                    "Unexpected U-Net skip shape mismatch: "
+                    f"decoder={tuple(x.shape[2:])}, encoder={tuple(skip.shape[2:])}"
+                )
+            x = block(torch.cat([skip, x], dim=1))
+
+        return self.out_conv(x)
+
+
 class TransformerBottleneck(nn.Module):
     def __init__(self, channels: int, num_heads: int, num_layers: int, mlp_ratio: float, dropout: float) -> None:
         super().__init__()

@@ -71,6 +71,10 @@ class SegmentationTask(Task):
             from framework.losses.brats_original import BraTSSigmoidRegionDiceLoss
 
             self.loss_fn = BraTSSigmoidRegionDiceLoss()
+        elif loss == "swinbts_dice_ce":
+            from framework.losses.brats_original import SwinBTSDiceCELoss
+
+            self.loss_fn = SwinBTSDiceCELoss()
         elif loss == "slim_unetr_focal_dice":
             from framework.losses.brats_original import SlimUNETRFocalDiceLoss
 

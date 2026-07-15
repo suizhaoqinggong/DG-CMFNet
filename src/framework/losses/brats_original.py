@@ -213,6 +213,43 @@ class BraTSSigmoidRegionDiceLoss(nn.Module):
         return dict(self._last_components)
 
 
+class SwinBTSDiceCELoss(nn.Module):
+    """SwinBTS Dice plus cross-entropy loss over its direct TC/WT/ET outputs.
+
+    Jiang et al. specify a three-map output and Dice + CE objective. Because
+    TC, WT, and ET are nested targets, the CE term is implemented as binary
+    cross entropy over the three sigmoid maps.
+    """
+
+    def __init__(self, smooth: float = 1e-5, order: Sequence[str] = ("tc", "wt", "et")) -> None:
+        super().__init__()
+        self.smooth = float(smooth)
+        self.order = tuple(order)
+        self._last_components: dict[str, torch.Tensor] = {}
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if logits.shape[1] != len(self.order):
+            raise ValueError(
+                "SwinBTSDiceCELoss expects direct region logits in TC/WT/ET order, "
+                f"got shape {tuple(logits.shape)}"
+            )
+        target_regions = _region_targets(targets, self.order).to(device=logits.device, dtype=logits.dtype)
+        probabilities = torch.sigmoid(logits)
+        dims = tuple(range(2, probabilities.ndim))
+        intersection = (probabilities * target_regions).sum(dim=dims)
+        denominator = probabilities.sum(dim=dims) + target_regions.sum(dim=dims)
+        dice_loss = 1.0 - ((2.0 * intersection + self.smooth) / (denominator + self.smooth)).mean()
+        ce_loss = F.binary_cross_entropy_with_logits(logits, target_regions)
+        self._last_components = {
+            "loss_dice": dice_loss.detach(),
+            "loss_ce": ce_loss.detach(),
+        }
+        return dice_loss + ce_loss
+
+    def get_last_components(self) -> dict[str, torch.Tensor]:
+        return dict(self._last_components)
+
+
 class SlimUNETRFocalDiceLoss(nn.Module):
     """Slim UNETR focal + Dice objective without requiring MONAI at runtime."""
 

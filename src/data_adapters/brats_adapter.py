@@ -384,6 +384,61 @@ class BraTSDatasetUncompressed(Dataset):
         )
 
 
+class BraTSSliceDataset(Dataset):
+    """Select several axial 2D slices from one patient volume for training.
+
+    The wrapped dataset keeps patient-level split assignment and applies its
+    3D augmentation before slices are selected. A volume is loaded once per
+    item, avoiding a complete disk read per individual slice.
+    """
+
+    def __init__(
+        self,
+        volume_dataset: Dataset,
+        slices_per_case: int = 16,
+        foreground_slice_ratio: float = 0.5,
+    ) -> None:
+        if slices_per_case < 1:
+            raise ValueError("slices_per_case must be positive")
+        if not 0.0 <= foreground_slice_ratio <= 1.0:
+            raise ValueError("foreground_slice_ratio must be in [0, 1]")
+        self.volume_dataset = volume_dataset
+        self.slices_per_case = int(slices_per_case)
+        self.foreground_slice_ratio = float(foreground_slice_ratio)
+
+    def __len__(self) -> int:
+        return len(self.volume_dataset)
+
+    def __getitem__(self, idx: int) -> Sample:
+        volume_sample = self.volume_dataset[idx]
+        volume = volume_sample["signal"]
+        label = volume_sample["label"]
+        if volume.ndim != 4 or label.ndim != 3:
+            raise ValueError("Expected [C, D, H, W] signals and [D, H, W] labels")
+
+        depth = label.shape[0]
+        foreground_depths = torch.nonzero((label != 0).any(dim=(1, 2)), as_tuple=False).flatten()
+        num_foreground = int(round(self.slices_per_case * self.foreground_slice_ratio))
+        selected: list[torch.Tensor] = []
+        if num_foreground and foreground_depths.numel():
+            selected.append(foreground_depths[torch.randint(foreground_depths.numel(), (num_foreground,))])
+        num_uniform = self.slices_per_case - sum(item.numel() for item in selected)
+        if num_uniform:
+            selected.append(torch.randint(depth, (num_uniform,)))
+        slice_indices = torch.cat(selected).long()
+
+        return Sample(
+            signal=volume[:, slice_indices].permute(1, 0, 2, 3).contiguous(),
+            label=label[slice_indices].contiguous(),
+            id=volume_sample["id"],
+            meta={
+                **volume_sample["meta"],
+                "slice_wise_2d": True,
+                "slice_indices": slice_indices.tolist(),
+            },
+        )
+
+
 def _pad_to_max(signals, labels):
     max_d = max(s.shape[1] for s in signals)
     max_h = max(s.shape[2] for s in signals)
@@ -423,6 +478,9 @@ class BraTSDataAdapter(DataAdapter):
         train_ids_file: str | None = None,
         val_ids_file: str | None = None,
         test_ids_file: str | None = None,
+        slice_wise_2d: bool = False,
+        slices_per_case: int = 16,
+        foreground_slice_ratio: float = 0.5,
     ) -> None:
         self.root_dir = root_dir
         self.val_ratio = val_ratio
@@ -440,6 +498,9 @@ class BraTSDataAdapter(DataAdapter):
         self.train_ids_file = train_ids_file
         self.val_ids_file = val_ids_file
         self.test_ids_file = test_ids_file
+        self.slice_wise_2d = slice_wise_2d
+        self.slices_per_case = slices_per_case
+        self.foreground_slice_ratio = foreground_slice_ratio
         self._datasets: tuple[Dataset, Dataset, Dataset] | None = None
 
     def prepare(self) -> None:
@@ -509,12 +570,30 @@ class BraTSDataAdapter(DataAdapter):
                 ),
             )
 
+        if self.slice_wise_2d:
+            train_dataset, val_dataset, test_dataset = self._datasets
+            self._datasets = (
+                BraTSSliceDataset(
+                    train_dataset,
+                    slices_per_case=self.slices_per_case,
+                    foreground_slice_ratio=self.foreground_slice_ratio,
+                ),
+                val_dataset,
+                test_dataset,
+            )
+
     def get_splits(self) -> tuple[Dataset, Dataset, Dataset]:
         if self._datasets is None:
             raise RuntimeError("Data adapter not prepared. Call prepare() first.")
         return self._datasets
 
     def collate_fn(self, batch: list[Sample]) -> Batch:
+        if batch[0]["meta"].get("slice_wise_2d", False):
+            signals = torch.cat([sample["signal"] for sample in batch], dim=0)
+            labels = torch.cat([sample["label"] for sample in batch], dim=0)
+            ids = [sample["id"] for sample in batch for _ in range(sample["signal"].shape[0])]
+            return Batch(signal=signals, label=labels, id=ids, meta=[sample["meta"] for sample in batch])
+
         signals = [s["signal"] for s in batch]
         labels = [s["label"] for s in batch]
         signals, labels = _pad_to_max(signals, labels)
@@ -525,3 +604,11 @@ class BraTSDataAdapter(DataAdapter):
             id=[s["id"] for s in batch],
             meta=[s["meta"] for s in batch],
         )
+
+
+class BraTS2DDataAdapter(BraTSDataAdapter):
+    """BraTS adapter with 2D training slices and whole-volume evaluation."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["slice_wise_2d"] = True
+        super().__init__(*args, **kwargs)

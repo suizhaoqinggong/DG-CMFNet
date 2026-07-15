@@ -1,6 +1,7 @@
 """Integration tests for the framework template."""
 
 import torch
+import torch.nn as nn
 
 from data_adapters.dummy_adapter import DummyDataAdapter
 from framework.contracts.types import Batch
@@ -135,6 +136,30 @@ def test_unet_family_models_return_framework_logits_shape():
         with torch.no_grad():
             outputs = model(batch)
         assert outputs.shape == (1, 3, 16, 16, 16)
+
+
+def test_paper_unet_3d_preserves_original_level_widths_and_same_padded_shape():
+    """The registered U-Net is the paper architecture lifted to 3D."""
+    from models.unet_variants import PaperUNet3D
+
+    model = PaperUNet3D(num_classes=3, num_modalities=2, bottleneck_dropout=0.0).eval()
+    assert model.encoder_channels == (64, 128, 256, 512, 1024)
+    assert len(model.pools) == len(model.upconvs) == len(model.decoder_blocks) == 4
+    assert all(
+        isinstance(layer, nn.Conv3d) and layer.kernel_size == (3, 3, 3) and layer.padding == (1, 1, 1)
+        for block in model.encoder_blocks
+        for layer in (block.net[0], block.net[2])
+    )
+
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+    assert outputs.shape == (1, 3, 32, 32, 32)
 
 
 def test_brats_region_outputs_postprocess_to_framework_probabilities():
@@ -484,6 +509,45 @@ def test_swinunetr_adapter_returns_framework_logits_shape():
         outputs = model(batch)
 
     assert outputs.shape == (1, 3, 32, 32, 32)
+
+
+def test_swinbts_returns_direct_tc_wt_et_region_logits():
+    """SwinBTS must implement its paper-specific region head, not SwinUNETR."""
+    from models.swinbts import SwinBTSAdapter
+
+    model = SwinBTSAdapter(
+        num_modalities=2,
+        img_size=(32, 32, 32),
+        embed_dim=8,
+        depths=[1, 1, 1, 1],
+        num_heads=[1, 2, 4, 8],
+        window_size=2,
+        drop_path_rate=0.0,
+        etrans_depth=1,
+    )
+    model.eval()
+    batch = Batch(
+        signal=torch.randn(1, 2, 32, 32, 32),
+        label=torch.zeros(1, 32, 32, 32).long(),
+        id=["s1"],
+        meta=[{}],
+    )
+    with torch.no_grad():
+        outputs = model(batch)
+
+    assert outputs.shape == (1, 3, 32, 32, 32)
+    assert model.region_order == ("tc", "wt", "et")
+
+
+def test_swinbts_dice_ce_loss_uses_nested_bra_ts_regions():
+    """The SwinBTS loss should be near zero for exact TC/WT/ET predictions."""
+    from framework.losses.brats_original import SwinBTSDiceCELoss
+
+    targets = torch.tensor([[[[0, 1], [2, 3]]]])
+    logits = torch.tensor(
+        [[[[[-12.0, 12.0], [-12.0, 12.0]]], [[[-12.0, 12.0], [12.0, 12.0]]], [[[-12.0, -12.0], [-12.0, 12.0]]]]]
+    )
+    assert SwinBTSDiceCELoss()(logits, targets).item() < 1e-3
 
 
 def test_vtunet_adapter_returns_framework_logits_shape():
