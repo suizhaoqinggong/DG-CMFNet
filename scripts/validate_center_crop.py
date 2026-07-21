@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,53 @@ from scripts.validate_full_volume import (
     compute_region_metrics,
     write_outputs,
 )
+
+
+def _reset_import_side_effects() -> None:
+    """Drop model-local package overrides left behind by previous evaluations.
+
+    SegMamba (v1) injects its bundled ``mamba_ssm`` BiMamba fork onto ``sys.path``
+    and into ``sys.modules``. SegMamba-V2 expects the stock package from
+    site-packages. Without this reset, a later V2 evaluation in the same process
+    fails with ``assert bimamba_type == "v3"``.
+    """
+    polluted_path_tokens = (
+        "/SegMamba/mamba",
+        "/SegMamba/causal-conv1d",
+        "\\SegMamba\\mamba",
+        "\\SegMamba\\causal-conv1d",
+    )
+    cleaned_paths: list[str] = []
+    for entry in sys.path:
+        normalized = entry.replace("\\", "/")
+        if any(token.replace("\\", "/") in normalized for token in polluted_path_tokens):
+            # Keep SegMamba-V2 source roots; only drop the v1 mamba fork paths.
+            if normalized.rstrip("/").endswith("/SegMamba-V2") or "/SegMamba-V2/" in normalized:
+                cleaned_paths.append(entry)
+                continue
+            if normalized.endswith("/mamba") or normalized.endswith("/causal-conv1d"):
+                continue
+        cleaned_paths.append(entry)
+    sys.path[:] = cleaned_paths
+
+    drop_prefixes = (
+        "mamba_ssm",
+        "causal_conv1d",
+        "selective_scan_cuda",
+        "causal_conv1d_cuda",
+        "_dgcmfnet_upstream_segmamba",
+        "_dgcmfnet_upstream_segmamba_v2",
+        "_dgcmfnet_upstream_nnmamba",
+    )
+    for module_name in list(sys.modules):
+        if module_name in drop_prefixes or any(
+            module_name == prefix or module_name.startswith(prefix + ".") for prefix in drop_prefixes
+        ):
+            del sys.modules[module_name]
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _parse_run_spec(spec: str) -> tuple[str, Path]:
@@ -243,8 +292,11 @@ def main() -> int:
     output_root.mkdir(parents=True, exist_ok=True)
 
     comparison_rows = []
-    for spec in args.run:
+    for index, spec in enumerate(args.run):
         name, run_dir = _parse_run_spec(spec)
+        # Isolate mamba/fork side effects between sequential model evaluations.
+        if index > 0:
+            _reset_import_side_effects()
         comparison_rows.append(
             evaluate_run(
                 name,
@@ -256,6 +308,8 @@ def main() -> int:
                 et_empty_pred_threshold=et_empty_pred_threshold,
             )
         )
+        # Also reset after each run so the next process-local import is clean.
+        _reset_import_side_effects()
 
     write_comparison(output_root, comparison_rows)
     print(f"\nComparison saved to: {output_root / 'comparison.csv'}")

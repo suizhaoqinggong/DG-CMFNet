@@ -27,6 +27,7 @@ from .unet_variants import (
     ResUNet3D,
     SlimUNETRAdapter,
     TransBTSAdapter,
+    UNet3D,
 )
 from .vtunet_adapter import VTUNetAdapter
 
@@ -35,7 +36,11 @@ ModelFactory = type[ModelAdapter]
 MODEL_REGISTRY_TABLE: dict[str, ModelFactory] = {
     "simple_net": cast(ModelFactory, SimpleNet),
     "dgcmfnet": cast(ModelFactory, DGCMFNet),
+    # Paper-faithful 64-1024 U-Net (current default configs/model.unet.toml).
     "unet": cast(ModelFactory, PaperUNet3D),
+    # Configurable UNet3D used by original-loss BraTS2020 comparison runs
+    # (snapshot keys: base_ch / channel_multipliers / norm / block_type).
+    "unet3d": cast(ModelFactory, UNet3D),
     "unet_2d": cast(ModelFactory, PaperUNet2D),
     "resunet": cast(ModelFactory, ResUNet3D),
     "resunet_2d": cast(ModelFactory, SliceWiseResUNet2D),

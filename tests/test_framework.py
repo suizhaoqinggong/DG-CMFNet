@@ -1515,6 +1515,11 @@ def test_shared_concat_decoder_can_guide_skips_before_fusion():
     ]
 
 
+def test_configurable_unet3d_is_registered_for_legacy_snapshots():
+    """Older experiment snapshots should resolve the configurable UNet3D explicitly."""
+    assert "unet3d" in create_default_registries().models
+
+
 def _run_recording_decoder(
     frequency_position=None,
 ) -> tuple[
