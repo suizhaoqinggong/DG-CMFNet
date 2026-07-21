@@ -1473,6 +1473,48 @@ class _RecordingGuidance(torch.nn.Module):
         return boundary
 
 
+def test_shared_concat_decoder_can_guide_skips_before_fusion():
+    """The V2 decoder should apply cross-layer guidance to skips before concatenation."""
+    from models.shared_encoder_concat_unet import SharedConcatDecoder
+
+    decoder = SharedConcatDecoder(
+        num_classes=4,
+        base_ch=1,
+        level_channels=[1, 2, 4, 8, 16, 32],
+        decoder_type="frequency_guided",
+        frequency_position="before_fusion",
+        frequency_stage_mapping=[[0, 2], [1, 3], [2, 4]],
+        frequency_gate_mode="residual",
+    )
+    recorders = []
+    for key in ("0", "1", "2"):
+        recorder = _RecordingGuidance()
+        decoder.frequency_guidance[key] = recorder
+        recorders.append(recorder)
+
+    decoder_input = [
+        torch.randn(1, 32, 1, 1, 1),
+        torch.randn(1, 16, 2, 2, 2),
+        torch.randn(1, 8, 4, 4, 4),
+        torch.randn(1, 4, 8, 8, 8),
+        torch.randn(1, 2, 16, 16, 16),
+        torch.randn(1, 1, 32, 32, 32),
+    ]
+
+    decoder.eval()
+    with torch.no_grad():
+        logits = decoder(decoder_input)
+
+    assert decoder.frequency_position == "before_fusion"
+    assert decoder.frequency_stage_mapping == ((0, 2), (1, 3), (2, 4))
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert [recorder.calls for recorder in recorders] == [
+        [((1, 4, 8, 8, 8), (1, 32, 1, 1, 1))],
+        [((1, 2, 16, 16, 16), (1, 16, 2, 2, 2))],
+        [((1, 1, 32, 32, 32), (1, 8, 4, 4, 4))],
+    ]
+
+
 def _run_recording_decoder(
     frequency_position=None,
 ) -> tuple[

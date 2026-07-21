@@ -304,6 +304,7 @@ class SharedConcatDecoder(nn.Module):
         norm_affine: bool = False,
         decoder_type: str = "standard",
         frequency_kernel_size: int = 3,
+        frequency_position: str = "decoder_feature",
         frequency_stage_mapping: Optional[Sequence[Sequence[int]]] = None,
         frequency_gate_mode: str = "multiplicative",
         frequency_gate_init_bias: float = 0.0,
@@ -336,28 +337,46 @@ class SharedConcatDecoder(nn.Module):
         self.conv = nn.Conv3d(c1, base_ch, kernel_size=3, padding=1)
         self.final_conv = nn.Conv3d(base_ch, num_classes, kernel_size=1, padding=0)
         self.decoder_feature_channels = [c6, c5, c4, c3, c2, c1]
+        self.decoder_stage_input_channels = [c6, c5, c4, c3, c2]
+        self.decoder_skip_channels = [c5, c4, c3, c2, c1]
         self.frequency_stage_mapping: tuple[tuple[int, int], ...] = ()
         self.frequency_guidance = nn.ModuleDict()
         self._boundary_guidance: dict[int, tuple[str, int]] = {}
+        self.frequency_position = self._validate_frequency_position(frequency_position)
 
         decoder_type = decoder_type.strip().lower()
         if decoder_type == "standard":
             pass
         elif decoder_type == "frequency_guided":
+            mapping_size = (
+                len(self.decoder_feature_channels)
+                if self.frequency_position == "decoder_feature"
+                else len(self.decoder_skip_channels)
+            )
             mapping = (
-                self._default_frequency_stage_mapping(len(self.decoder_feature_channels))
+                self._default_frequency_stage_mapping(mapping_size)
                 if frequency_stage_mapping is None
                 else frequency_stage_mapping
             )
             self.frequency_stage_mapping = self._validate_frequency_stage_mapping(
                 mapping,
-                num_stages=len(self.decoder_feature_channels),
+                num_stages=mapping_size,
+            )
+            semantic_channels = (
+                self.decoder_feature_channels
+                if self.frequency_position == "decoder_feature"
+                else self.decoder_stage_input_channels
+            )
+            boundary_channels = (
+                self.decoder_feature_channels
+                if self.frequency_position == "decoder_feature"
+                else self.decoder_skip_channels
             )
             for idx, (semantic_idx, boundary_idx) in enumerate(self.frequency_stage_mapping):
                 key = str(idx)
                 self.frequency_guidance[key] = _make_frequency_guidance(
-                    semantic_ch=self.decoder_feature_channels[semantic_idx],
-                    boundary_ch=self.decoder_feature_channels[boundary_idx],
+                    semantic_ch=semantic_channels[semantic_idx],
+                    boundary_ch=boundary_channels[boundary_idx],
                     frequency_kernel_size=frequency_kernel_size,
                     gate_mode=frequency_gate_mode,
                     gate_init_bias=frequency_gate_init_bias,
@@ -367,6 +386,17 @@ class SharedConcatDecoder(nn.Module):
             raise ValueError(
                 f"Unknown decoder_type '{decoder_type}'. Expected 'standard' or 'frequency_guided'."
             )
+
+    @staticmethod
+    def _validate_frequency_position(position: str) -> str:
+        value = position.strip().lower()
+        aliases = {"pre_concat_skip": "before_fusion"}
+        value = aliases.get(value, value)
+        if value not in {"decoder_feature", "before_fusion"}:
+            raise ValueError(
+                "SharedConcatDecoder frequency_position must be 'decoder_feature' or 'before_fusion'"
+            )
+        return value
 
     @staticmethod
     def _default_frequency_stage_mapping(num_stages: int) -> tuple[tuple[int, int], ...]:
@@ -420,33 +450,32 @@ class SharedConcatDecoder(nn.Module):
         bottleneck_input, decoder_input5, decoder_input4, decoder_input3, decoder_input2, decoder_input1 = (
             decoder_input
         )
-        decoder_features = {0: bottleneck_input}
+        up_blocks = (self.up_bottleneck, self.up4, self.up3, self.up2, self.up1)
+        conv_blocks = (self.conv_5, self.conv_4, self.conv_3, self.conv_2, self.conv_1)
+        skip_features = (decoder_input5, decoder_input4, decoder_input3, decoder_input2, decoder_input1)
 
-        bottleneck_features_up = self.up_bottleneck(bottleneck_input, decoder_input5.shape[2:])
-        crsf_5 = self.conv_5(torch.cat([bottleneck_features_up, decoder_input5], dim=1))
-        crsf_5 = self._apply_frequency_guidance(1, crsf_5, decoder_features)
-        decoder_features[1] = crsf_5
+        x = bottleneck_input
+        if self.frequency_position == "before_fusion":
+            decoder_features: dict[int, torch.Tensor] = {}
+            for stage_idx, (up_block, conv_block, skip) in enumerate(
+                zip(up_blocks, conv_blocks, skip_features)
+            ):
+                decoder_features[stage_idx] = x
+                skip = self._apply_frequency_guidance(stage_idx, skip, decoder_features)
+                upsampled = up_block(x, skip.shape[2:])
+                x = conv_block(torch.cat([upsampled, skip], dim=1))
+        else:
+            decoder_features = {0: x}
+            for stage_idx, (up_block, conv_block, skip) in enumerate(
+                zip(up_blocks, conv_blocks, skip_features),
+                start=1,
+            ):
+                upsampled = up_block(x, skip.shape[2:])
+                x = conv_block(torch.cat([upsampled, skip], dim=1))
+                x = self._apply_frequency_guidance(stage_idx, x, decoder_features)
+                decoder_features[stage_idx] = x
 
-        up4 = self.up4(crsf_5, decoder_input4.shape[2:])
-        crsf_4 = self.conv_4(torch.cat([up4, decoder_input4], dim=1))
-        crsf_4 = self._apply_frequency_guidance(2, crsf_4, decoder_features)
-        decoder_features[2] = crsf_4
-
-        up3 = self.up3(crsf_4, decoder_input3.shape[2:])
-        crsf_3 = self.conv_3(torch.cat([up3, decoder_input3], dim=1))
-        crsf_3 = self._apply_frequency_guidance(3, crsf_3, decoder_features)
-        decoder_features[3] = crsf_3
-
-        up2 = self.up2(crsf_3, decoder_input2.shape[2:])
-        crsf_2 = self.conv_2(torch.cat([up2, decoder_input2], dim=1))
-        crsf_2 = self._apply_frequency_guidance(4, crsf_2, decoder_features)
-        decoder_features[4] = crsf_2
-
-        up1 = self.up1(crsf_2, decoder_input1.shape[2:])
-        crsf_1 = self.conv_1(torch.cat([up1, decoder_input1], dim=1))
-        crsf_1 = self._apply_frequency_guidance(5, crsf_1, decoder_features)
-
-        return self.final_conv(self.conv(crsf_1))
+        return self.final_conv(self.conv(x))
 
 
 class SharedEncoderConcatUNet(nn.Module):
@@ -668,6 +697,7 @@ class BaselineV2(SharedEncoderConcatUNet):
             norm_affine=self.norm_affine,
             decoder_type=decoder_type,
             frequency_kernel_size=int(decoder_frequency_kernel_size),
+            frequency_position=self.decoder_frequency_position,
             frequency_stage_mapping=decoder_frequency_stage_mapping,
             frequency_gate_mode=decoder_frequency_gate_mode,
             frequency_gate_init_bias=float(decoder_frequency_gate_init_bias),
@@ -688,8 +718,12 @@ class BaselineV2(SharedEncoderConcatUNet):
     @staticmethod
     def _validate_decoder_frequency_position(position: str) -> str:
         value = position.strip().lower()
-        if value != "decoder_feature":
-            raise ValueError("baseline_V2 currently supports decoder_frequency_position='decoder_feature' only")
+        aliases = {"pre_concat_skip": "before_fusion"}
+        value = aliases.get(value, value)
+        if value not in {"decoder_feature", "before_fusion"}:
+            raise ValueError(
+                "baseline_V2 decoder_frequency_position must be 'decoder_feature' or 'before_fusion'"
+            )
         return value
 
     def _fuse_modality_levels(self, modality_features: list[list[torch.Tensor]]) -> list[torch.Tensor]:
