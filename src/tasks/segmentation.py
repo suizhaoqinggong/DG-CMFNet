@@ -43,6 +43,10 @@ class SegmentationTask(Task):
             from torch.nn import CrossEntropyLoss
 
             self.loss_fn = CrossEntropyLoss()
+        elif loss == "focal":
+            from framework.losses.uahl import SoftmaxFocalLoss
+
+            self.loss_fn = SoftmaxFocalLoss(num_classes=num_classes, gamma=loss_gamma)
         elif loss == "dc_and_ce":
             from framework.losses.dc_and_ce import DcAndCeLoss
 

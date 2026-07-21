@@ -941,6 +941,35 @@ def test_uahl_records_loss_components_after_forward():
     assert all(value >= 0 for value in components.values())
 
 
+def test_softmax_focal_loss_matches_uahl_focal_component():
+    """Focal-only ablations should reuse the exact focal term reported by U-AHL."""
+    from framework.losses.uahl import SoftmaxFocalLoss, UncertaintyAwareHybridLoss
+
+    logits = torch.tensor(
+        [
+            [
+                [[[3.0, -1.0]]],
+                [[[0.0, 0.5]]],
+                [[[-1.0, 2.5]]],
+                [[[-2.0, 0.0]]],
+            ]
+        ],
+        requires_grad=True,
+    )
+    targets = torch.tensor([[[[0, 2]]]])
+    focal_only = SoftmaxFocalLoss(num_classes=4, gamma=2.0)
+    uahl = UncertaintyAwareHybridLoss(num_classes=4, gamma=2.0)
+
+    actual = focal_only(logits, targets)
+    probs, targets_onehot = uahl._prepare_inputs(logits, targets)
+    expected = uahl._focal_term(probs, targets_onehot)
+
+    assert torch.allclose(actual, expected)
+    assert set(focal_only.get_last_components()) == {"loss_focal"}
+    actual.backward()
+    assert logits.grad is not None
+
+
 def test_dc_and_ce_accepts_framework_segmentation_label_shape():
     """nnFormer loss should accept framework labels shaped [B, D, H, W]."""
     from framework.losses.dc_and_ce import DcAndCeLoss
