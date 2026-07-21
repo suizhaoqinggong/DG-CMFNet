@@ -8,6 +8,7 @@ from framework.registry.registry import Registry
 from .attention_unet import AttentionUNet
 from .dgcmfnet import DGCMFNet
 from .nnformer_adapter import NnFormerAdapter
+from .nnmamba_adapter import NnMambaAdapter
 from .nnunet_adapter import NnUNetAdapter
 from .resunet_2d import SliceWiseResUNet2D
 from .segformer3d_adapter import SegFormer3DAdapter
@@ -44,6 +45,7 @@ MODEL_REGISTRY_TABLE: dict[str, ModelFactory] = {
     "nestedformer": cast(ModelFactory, NestedFormerAdapter),
     "slim_unetr": cast(ModelFactory, SlimUNETRAdapter),
     "nnformer": cast(ModelFactory, NnFormerAdapter),
+    "nnmamba": cast(ModelFactory, NnMambaAdapter),
     "nnunet": cast(ModelFactory, NnUNetAdapter),
     "segformer3d": cast(ModelFactory, SegFormer3DAdapter),
     "segmamba": cast(ModelFactory, SegMambaAdapter),

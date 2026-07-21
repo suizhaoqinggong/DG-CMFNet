@@ -89,6 +89,10 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+nnmamba = [
+    { name = "causal-conv1d" },
+    { name = "mamba-ssm" },
+]
 nnunet = [
     { name = "dynamic-network-architectures" },
 ]
@@ -115,6 +119,7 @@ umamba = [
 
 [package.metadata]
 requires-dist = [
+    { name = "causal-conv1d", marker = "extra == 'nnmamba'", directory = "../causal-conv1d-1.4-src" },
     { name = "causal-conv1d", marker = "extra == 'segmamba'", directory = "../causal-conv1d-1.4-src" },
     { name = "causal-conv1d", marker = "extra == 'segmamba-v2'", directory = "../causal-conv1d-1.4-src" },
     { name = "causal-conv1d", marker = "extra == 'umamba'", directory = "../causal-conv1d-1.4-src" },
@@ -122,6 +127,7 @@ requires-dist = [
     { name = "dynamic-network-architectures", marker = "extra == 'umamba'", specifier = "==0.3.1" },
     { name = "einops", marker = "extra == 'segmamba-v2'", specifier = ">=0.6" },
     { name = "einops", marker = "extra == 'swinunetr'", specifier = ">=0.6" },
+    { name = "mamba-ssm", marker = "extra == 'nnmamba'", directory = "../mamba-ssm-src" },
     { name = "mamba-ssm", marker = "extra == 'segmamba'", directory = "../mamba-ssm-src" },
     { name = "mamba-ssm", marker = "extra == 'segmamba-v2'", directory = "../mamba-ssm-src" },
     { name = "mamba-ssm", marker = "extra == 'umamba'", directory = "../mamba-ssm-src" },
@@ -140,7 +146,7 @@ requires-dist = [
     { name = "torch", specifier = ">=2.0" },
     { name = "torchvision", specifier = ">=0.15" },
 ]
-provides-extras = ["dev", "nnunet", "swinunetr", "umamba", "segmamba-v2", "segmamba"]
+provides-extras = ["dev", "nnunet", "swinunetr", "umamba", "nnmamba", "segmamba-v2", "segmamba"]
 
 [[package]]
 name = "dynamic-network-architectures"
