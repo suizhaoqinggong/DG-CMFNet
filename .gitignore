@@ -20,3 +20,4 @@ metrics.jsonl
 .vscode/
 *.swp
 *.swo
+node_modules

@@ -70,6 +70,35 @@ class UncertaintyAwareHybridLoss(nn.Module):
         """Return the raw component tensors from the latest forward pass (detached)."""
         return dict(self._last_components)
 
+    def _prepare_inputs(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert logits and integer labels to masked probabilities and one-hot labels."""
+        if self.ignore_index is not None:
+            mask = targets != self.ignore_index
+            scatter_targets = targets.masked_fill(~mask, 0)
+        else:
+            mask = torch.ones_like(targets, dtype=torch.bool)
+            scatter_targets = targets
+
+        targets_onehot = torch.zeros(
+            logits.shape[0],
+            self.num_classes,
+            *logits.shape[2:],
+            device=logits.device,
+            dtype=logits.dtype,
+        )
+        targets_onehot = targets_onehot.scatter_(1, scatter_targets.unsqueeze(1), 1.0)
+
+        if self.ignore_index is not None:
+            mask_expanded = mask.unsqueeze(1).expand_as(logits)
+            logits = logits * mask_expanded
+            targets_onehot = targets_onehot * mask_expanded
+
+        return F.softmax(logits, dim=1), targets_onehot
+
     def forward(
         self,
         logits: torch.Tensor,
@@ -82,32 +111,7 @@ class UncertaintyAwareHybridLoss(nn.Module):
         Returns:
             scalar loss tensor
         """
-        # Create mask for ignore_index
-        if self.ignore_index is not None:
-            mask = targets != self.ignore_index
-        else:
-            mask = torch.ones_like(targets, dtype=torch.bool)
-
-        # Convert targets to one-hot
-        # targets: [B, D, H, W] -> [B, 1, D, H, W]
-        targets = targets.unsqueeze(1)
-        targets_onehot = torch.zeros(
-            logits.shape[0],
-            self.num_classes,
-            *logits.shape[2:],
-            device=logits.device,
-            dtype=logits.dtype,
-        )
-        targets_onehot = targets_onehot.scatter_(1, targets, 1.0)
-
-        # Apply mask to ignore pixels
-        if self.ignore_index is not None:
-            mask_expanded = mask.unsqueeze(1).expand_as(logits)
-            logits = logits * mask_expanded
-            targets_onehot = targets_onehot * mask_expanded
-
-        # Softmax probabilities
-        probs = F.softmax(logits, dim=1)
+        probs, targets_onehot = self._prepare_inputs(logits, targets)
 
         # Compute components
         loss_dice = self._dice_loss(probs, targets_onehot)
@@ -121,3 +125,29 @@ class UncertaintyAwareHybridLoss(nn.Module):
         }
         total = loss_dice + self.lambda_alpha * loss_focal + self.lambda_beta * loss_entropy
         return total
+
+
+class SoftmaxFocalLoss(UncertaintyAwareHybridLoss):
+    """Focal-only segmentation loss using the same term as U-AHL Eq. 16."""
+
+    def __init__(
+        self,
+        num_classes: int = 4,
+        gamma: float = 2.0,
+        epsilon: float = 1e-6,
+        ignore_index: int | None = None,
+    ) -> None:
+        super().__init__(
+            num_classes=num_classes,
+            lambda_alpha=0.0,
+            lambda_beta=0.0,
+            gamma=gamma,
+            epsilon=epsilon,
+            ignore_index=ignore_index,
+        )
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probs, targets_onehot = self._prepare_inputs(logits, targets)
+        loss_focal = self._focal_term(probs, targets_onehot)
+        self._last_components = {"loss_focal": loss_focal.detach()}
+        return loss_focal

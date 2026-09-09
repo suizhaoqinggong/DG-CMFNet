@@ -82,14 +82,18 @@ def _low_pass3d(x: torch.Tensor, kernel_size: int) -> torch.Tensor:
 
 
 class FrequencyGuidance3d(nn.Module):
-    """Use deep low-frequency semantics to enhance shallow high-frequency boundaries."""
+    """Use deep low-frequency semantics to modulate shallow high-frequency boundaries.
+
+    The paper-defined residual mode reconstructs the refined shallow feature as
+    ``boundary_low + boundary_high * tanh(semantic_gate(semantic_low))``.
+    """
 
     def __init__(
         self,
         semantic_ch: int,
         boundary_ch: int,
         frequency_kernel_size: int = 3,
-        gate_mode: str = "multiplicative",
+        gate_mode: str = "residual",
         gate_init_bias: float = 0.0,
     ) -> None:
         super().__init__()
@@ -120,7 +124,7 @@ class FrequencyGuidance3d(nn.Module):
             return boundary_low + boundary_high * guide
 
         scale = torch.tanh(guide)
-        return boundary + boundary_high * scale
+        return boundary_low + boundary_high * scale
 
 
 # ---------------------------------------------------------------------------

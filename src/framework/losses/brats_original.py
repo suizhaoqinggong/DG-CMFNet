@@ -154,9 +154,9 @@ class MultiLabelBCEFocalLoss(nn.Module):
 
 
 class TransBTSSoftmaxDiceLoss(nn.Module):
-    """TransBTS default softmax Dice loss adapted to DG-CMFNet labels."""
+    """TransBTS softmax Dice loss with explicit background supervision."""
 
-    def __init__(self, smooth: float = 1e-5, classes: Sequence[int] = (1, 2, 3)) -> None:
+    def __init__(self, smooth: float = 1e-5, classes: Sequence[int] = (0, 1, 2, 3)) -> None:
         super().__init__()
         self.smooth = float(smooth)
         self.classes = tuple(int(c) for c in classes)

@@ -383,6 +383,60 @@ def test_dgcmfnet_v2_config_builds_registered_model():
     assert model.decoder.frequency_guidance["0"].gate_mode == "residual"
 
 
+def test_dgcmfnet_v2_before_fusion_config_builds_registered_model():
+    """The before-fusion variant should guide skip features before decoder concatenation."""
+    model_config = load_toml("configs/model.dgcmfnet_V2.before_fusion.toml")["model"]
+    model_name = model_config.pop("name")
+    model = create_default_registries().models.create(model_name, **model_config)
+
+    assert model.decoder_frequency_position == "before_fusion"
+    assert model.decoder.frequency_position == "before_fusion"
+    assert model.decoder.frequency_stage_mapping == ((0, 2), (1, 3), (2, 4))
+    assert model.decoder.frequency_guidance["0"].semantic_gate.in_channels == 1024
+    assert model.decoder.frequency_guidance["0"].semantic_gate.out_channels == 128
+
+
+def test_shared_concat_decoder_can_apply_frequency_guidance_before_fusion():
+    """Before-fusion FDFM should refine each selected skip before concatenation and convolution."""
+    from models.shared_encoder_concat_unet import SharedConcatDecoder
+
+    decoder = SharedConcatDecoder(
+        num_classes=4,
+        num_modalities=2,
+        base_ch=1,
+        decoder_type="frequency_guided",
+        frequency_position="before_fusion",
+        frequency_gate_mode="residual",
+    )
+    recorders = []
+    for key in ("0", "1", "2"):
+        recorder = _RecordingGuidance()
+        decoder.frequency_guidance[key] = recorder
+        recorders.append(recorder)
+
+    decoder_input = [
+        torch.randn(1, 64, 1, 1, 1),
+        torch.randn(1, 32, 2, 2, 2),
+        torch.randn(1, 16, 4, 4, 4),
+        torch.randn(1, 8, 8, 8, 8),
+        torch.randn(1, 4, 16, 16, 16),
+        torch.randn(1, 2, 32, 32, 32),
+    ]
+
+    decoder.eval()
+    with torch.no_grad():
+        logits = decoder(decoder_input)
+
+    assert decoder.frequency_position == "before_fusion"
+    assert decoder.frequency_stage_mapping == ((0, 2), (1, 3), (2, 4))
+    assert logits.shape == (1, 4, 32, 32, 32)
+    assert [recorder.calls for recorder in recorders] == [
+        [((1, 8, 8, 8, 8), (1, 64, 1, 1, 1))],
+        [((1, 4, 16, 16, 16), (1, 32, 2, 2, 2))],
+        [((1, 2, 32, 32, 32), (1, 16, 4, 4, 4))],
+    ]
+
+
 def test_baseline_v2_config_builds_plain_backbone():
     """The baseline_V2 TOML config should keep all DG-CMFNet modules disabled."""
     from models.shared_encoder_concat_unet import BaselineV2
@@ -914,6 +968,22 @@ def test_uahl_focal_term_uses_target_class_probabilities():
     assert loss_fn._focal_term(confident_probs, targets_onehot) < loss_fn._focal_term(uniform_probs, targets_onehot)
 
 
+def test_softmax_focal_loss_matches_uahl_focal_component():
+    """Focal-only ablations must use exactly the focal term from U-AHL."""
+    from framework.losses.uahl import SoftmaxFocalLoss, UncertaintyAwareHybridLoss
+
+    logits = torch.randn(2, 4, 1, 2, 2)
+    targets = torch.randint(0, 4, (2, 1, 2, 2))
+    focal = SoftmaxFocalLoss(num_classes=4, gamma=2.0)
+    uahl = UncertaintyAwareHybridLoss(num_classes=4, gamma=2.0)
+
+    focal_loss = focal(logits, targets)
+    uahl(logits, targets)
+
+    assert torch.isclose(focal_loss.detach(), uahl.get_last_components()["loss_focal"])
+    assert set(focal.get_last_components()) == {"loss_focal"}
+
+
 def test_uahl_entropy_term_uses_standard_predictive_entropy():
     """UAHL entropy should sum over classes before averaging voxels."""
     from framework.losses.uahl import UncertaintyAwareHybridLoss
@@ -983,6 +1053,32 @@ def test_brats_edice_loss_records_dice_and_bce_components():
 
     assert torch.isfinite(loss)
     assert set(components) == {"loss_dice", "loss_bce"}
+
+
+def test_transbts_softmax_dice_supervises_background():
+    """TransBTS Dice should penalize predictions that collapse background into class 1."""
+    from framework.losses.brats_original import TransBTSSoftmaxDiceLoss
+
+    loss_fn = TransBTSSoftmaxDiceLoss()
+    targets = torch.zeros(1, 2, 2, 2, dtype=torch.long)
+    correct_logits = torch.full((1, 4, 2, 2, 2), -10.0)
+    correct_logits[:, 0] = 10.0
+    collapsed_logits = torch.full((1, 4, 2, 2, 2), -10.0)
+    collapsed_logits[:, 1] = 10.0
+
+    correct_loss = loss_fn(correct_logits, targets)
+    collapsed_loss = loss_fn(collapsed_logits, targets)
+    components = loss_fn.get_last_components()
+
+    assert loss_fn.classes == (0, 1, 2, 3)
+    assert set(components) == {
+        "loss_dice_class_0",
+        "loss_dice_class_1",
+        "loss_dice_class_2",
+        "loss_dice_class_3",
+    }
+    assert components["loss_dice_class_0"] > 0.99
+    assert collapsed_loss > correct_loss
 
 
 def test_multilabel_bce_focal_gamma_zero_matches_bce_with_logits():
@@ -1308,7 +1404,12 @@ def test_frequency_guidance_uses_semantic_low_to_enhance_boundary_high():
     """Deep low-frequency semantics should gate shallow high-frequency detail."""
     from models.dgcmfnet import FrequencyGuidance3d, _low_pass3d
 
-    guidance = FrequencyGuidance3d(semantic_ch=1, boundary_ch=1, frequency_kernel_size=3)
+    guidance = FrequencyGuidance3d(
+        semantic_ch=1,
+        boundary_ch=1,
+        frequency_kernel_size=3,
+        gate_mode="multiplicative",
+    )
     boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
     semantic = torch.ones(1, 1, 1, 1, 1)
 
@@ -1330,6 +1431,7 @@ def test_frequency_guidance_positive_gate_bias_preserves_more_boundary_high_freq
         semantic_ch=1,
         boundary_ch=1,
         frequency_kernel_size=3,
+        gate_mode="multiplicative",
         gate_init_bias=2.0,
     )
     boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
@@ -1345,15 +1447,16 @@ def test_frequency_guidance_positive_gate_bias_preserves_more_boundary_high_freq
     assert torch.allclose(enhanced, expected)
 
 
-def test_frequency_guidance_residual_gate_starts_as_identity():
-    """Residual frequency guidance should start as an identity mapping with zero gate init."""
-    from models.dgcmfnet import FrequencyGuidance3d
+def test_frequency_guidance_residual_gate_matches_paper_formula():
+    """Residual FDFM should reconstruct the shallow feature from its low-pass base and tanh-gated detail."""
+    from models.dgcmfnet import FrequencyGuidance3d, _low_pass3d
 
     guidance = FrequencyGuidance3d(
         semantic_ch=1,
         boundary_ch=1,
         frequency_kernel_size=3,
         gate_mode="residual",
+        gate_init_bias=0.75,
     )
     boundary = torch.arange(27, dtype=torch.float32).view(1, 1, 3, 3, 3)
     semantic = torch.ones(1, 1, 1, 1, 1)
@@ -1361,11 +1464,15 @@ def test_frequency_guidance_residual_gate_starts_as_identity():
     with torch.no_grad():
         enhanced = guidance(boundary, semantic)
 
-    assert torch.allclose(enhanced, boundary)
+    boundary_low = _low_pass3d(boundary, 3)
+    boundary_high = boundary - boundary_low
+    expected = boundary_low + boundary_high * torch.tanh(torch.tensor(0.75))
+
+    assert torch.allclose(enhanced, expected)
 
 
-def test_shared_decoder_frequency_guidance_defaults_to_residual_identity():
-    """FDFM should default to residual identity initialization instead of attenuating high-frequency detail."""
+def test_shared_decoder_frequency_guidance_defaults_to_paper_residual_mode():
+    """FDFM should default to the paper-defined tanh-gated low-pass reconstruction."""
     from models.dgcmfnet import SharedDecoder
 
     decoder = SharedDecoder(base_ch=2, out_ch=4, decoder_type="frequency_guided")

@@ -17,6 +17,7 @@ dependencies = [
     "nibabel>=5.0",
     "scipy>=1.10",
     "timm>=0.9",
+    "matplotlib>=3.9.4",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +35,10 @@ swinunetr = [
 ]
 umamba = [
     "dynamic-network-architectures==0.3.1",
+    "causal-conv1d==1.4.0",
+    "mamba-ssm==2.2.4",
+]
+nnmamba = [
     "causal-conv1d==1.4.0",
     "mamba-ssm==2.2.4",
 ]
@@ -78,6 +83,15 @@ mamba-ssm = ["torch"]
 causal-conv1d = { CAUSAL_CONV1D_FORCE_BUILD = "TRUE", MAX_JOBS = "2" }
 mamba-ssm = { MAMBA_FORCE_BUILD = "TRUE", MAX_JOBS = "2" }
 
-[tool.uv.sources]
-causal-conv1d = { path = "../causal-conv1d-1.4-src" }
-mamba-ssm = { path = "../mamba-ssm-src" }
+# These CUDA packages expose their metadata through setup.py, which imports
+# PyTorch and probes CUDA. Supplying the pinned metadata lets uv resolve the
+# optional extras without compiling them during an ordinary sync/lock.
+[[tool.uv.dependency-metadata]]
+name = "causal-conv1d"
+version = "1.4.0"
+requires-dist = ["torch", "packaging", "ninja"]
+
+[[tool.uv.dependency-metadata]]
+name = "mamba-ssm"
+version = "2.2.4"
+requires-dist = ["torch", "packaging", "ninja", "einops", "transformers"]
